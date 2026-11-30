@@ -36,18 +36,46 @@
     opacity:0;transform:translateY(-6px) scale(.99);pointer-events:none;
     transition:opacity .22s var(--ease),transform .22s var(--ease)}
   .msel-panel.open{opacity:1;transform:none;pointer-events:auto}
-  .msel-tools{display:flex;gap:8px;padding:8px;border-bottom:1px solid var(--line);background:#fbfcfe}
-  .msel-search{flex:1;padding:7px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;outline:none;min-width:0}
-  .msel-list{max-height:290px;overflow:auto;padding:6px}
+  .msel-tools{display:flex;gap:6px;padding:8px;border-bottom:1px solid var(--line);background:#fbfcfe;flex-wrap:wrap;align-items:center}
+  .msel-tools .btn{padding:6px 10px;font-size:12px;white-space:nowrap}
+  .msel-search{flex:1;padding:7px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;outline:none;min-width:120px}
+  .msel-hint{padding:5px 10px;font-size:11px;color:var(--ink2);background:#f8f9fc;border-bottom:1px solid var(--line)}
+  .inst-panel{border:1px solid var(--line);border-radius:10px;background:#fbfcfe;overflow:hidden;
+    animation:rise .28s ease both}
+  .inst-title{font-size:11px;font-weight:600;color:var(--ink2);padding:7px 10px;letter-spacing:.4px;
+    border-bottom:1px solid var(--line);background:#f6f8fc}
+  .inst-list{padding:5px}
+  .inst-row{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;font-size:12px;
+    animation:rise .26s ease both;transition:background .16s}
+  .inst-row:hover{background:#f4f6fb}
+  .inst-dot{width:8px;height:8px;border-radius:50%;background:#22c55e;flex:none;
+    box-shadow:0 0 0 3px rgba(34,197,94,.14)}
+  .inst-dot.busy{background:#f59e0b;box-shadow:0 0 0 3px rgba(245,158,11,.16)}
+  .inst-name{font-weight:600;color:var(--ink);flex:1;min-width:0;overflow:hidden;
+    text-overflow:ellipsis;white-space:nowrap}
+  .inst-tag{font-size:10px;padding:2px 7px;border-radius:99px;border:1px solid var(--line);
+    background:#fff;color:var(--ink2);white-space:nowrap}
+  .inst-tag.ok{border-color:#bbf7d0;background:#f0fdf4;color:#15803d}
+  .inst-tag.warn{border-color:#fde68a;background:#fffbeb;color:#b45309}
+  .msel-list{position:relative;max-height:290px;overflow:auto;padding:6px;user-select:none;-webkit-user-select:none}
   .msel-group{font-size:11px;color:var(--ink2);padding:8px 8px 4px;font-weight:600;letter-spacing:.4px}
   .msel-item{display:flex;align-items:center;gap:9px;padding:8px 9px;border-radius:8px;cursor:pointer;
     transition:background .16s}
   .msel-item:hover{background:#f4f6fb}
+  .msel-item.in-marquee{background:var(--blue-soft);outline:1px solid #b9cdf3}
+  .msel-item.disabled{opacity:.56;cursor:not-allowed;background:#fafbfd}
+  .msel-item.disabled:hover{background:#fafbfd}
   .msel-item input{width:15px;height:15px;accent-color:var(--blue);cursor:pointer;flex:none}
+  .msel-item.disabled input{cursor:not-allowed}
   .msel-item .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .msel-item .subid{font-size:11px;color:#8b93a7;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
   .msel-item .tag{font-size:10px;padding:1px 7px;border-radius:20px;border:1px solid var(--line);
     color:var(--ink2);background:#fafbfd;flex:none}
   .msel-item .tag.g{background:var(--blue-soft);border-color:#d8e3ff;color:#1e40af}
+  .msel-item .tag.warn-tag{background:#fff4e5;border-color:#f0c78a;color:#9a5b13}
+  .msel-item .tag.dup-tag{background:#f3e8ff;border-color:#d8b4fe;color:#6b21a8}
+  .msel-marquee{position:absolute;border:1.5px solid var(--blue);background:rgba(37,99,235,.12);border-radius:4px;pointer-events:none;z-index:5}
+  .msel-more{width:100%;margin-top:4px;padding:7px;font-size:12px}
   .msel-empty{padding:22px;text-align:center;color:var(--ink2);font-size:12px}
 
   /* 模式切换（分段控件） */
@@ -66,6 +94,7 @@
   .chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:4px 9px;border-radius:20px;
     background:#f2f4f9;border:1px solid var(--line);color:var(--ink);animation:fade .3s var(--ease) both}
   .chip.g{background:var(--blue-soft);border-color:#d8e3ff}
+  .chip.more{background:#eef2f7;color:var(--ink2)}
   .chip .x{cursor:pointer;color:#8b93a7;font-weight:700;line-height:1}
   .chip .x:hover{color:var(--red)}
 
@@ -116,6 +145,11 @@
 
       <div class="warn" id="accWarn" style="display:none"></div>
 
+      <div id="instPanel" class="inst-panel" style="display:none">
+        <div class="inst-title">在线微信实例</div>
+        <div id="instList" class="inst-list"></div>
+      </div>
+
       <label>发送目标（群聊 / 好友分组显示，可多选）</label>
       <div class="msel" id="msel">
         <button class="msel-btn" id="mselBtn" type="button">
@@ -124,14 +158,17 @@
         </button>
         <div class="msel-panel" id="mselPanel">
           <div class="msel-tools">
-            <input class="msel-search" id="mselSearch" placeholder="搜索名称…" aria-label="搜索群聊或好友名称">
+            <input class="msel-search" id="mselSearch" placeholder="搜索名称 / 备注 / wxid…" aria-label="搜索群聊或好友名称">
+            <button class="btn" id="selAll" type="button">全选</button>
             <button class="btn" id="selAllGroups" type="button">全选群</button>
             <button class="btn" id="selNone" type="button">清空</button>
           </div>
+          <div class="msel-hint">按住左键拖拽可框选 · Ctrl 反向切换 · 不可定位联系人已自动跳过</div>
           <div class="msel-list" id="mselList"><div class="msel-empty">读取中…</div></div>
         </div>
       </div>
       <div class="chips" id="chips"></div>
+      <div class="warn" id="selWarn" style="display:none"></div>
 
       <div class="metrics" style="margin-top:16px">
         <div class="metric"><div class="k">群聊</div><div class="v" id="mGroups">–</div></div>
@@ -575,6 +612,7 @@
 <div class="toast" id="toast"></div>
 
 <script src="common.js"></script>
+<script src="msel.js"></script>
 <script>
 'use strict';
 // $ / escapeHtml / toast / api / WCS / API_BASE / API_TOKEN / WEEKDAYS
@@ -583,6 +621,30 @@
 
 let state = { groups: [], friends: [], selected: new Map(), plan: null, polling: null,
   mediaSource: 'none', mediaPaths: [] };
+
+const mselCtrl = WcsMsel.createMselController({
+  rootEl: $('msel'),
+  btnEl: $('mselBtn'),
+  panelEl: $('mselPanel'),
+  textEl: $('mselText'),
+  searchEl: $('mselSearch'),
+  listEl: $('mselList'),
+  chipsEl: $('chips'),
+  mGroupsEl: $('mGroups'),
+  mFriendsEl: $('mFriends'),
+  mSelectedEl: $('mSelected'),
+  selAllBtn: $('selAll'),
+  selAllGroupsBtn: $('selAllGroups'),
+  selNoneBtn: $('selNone'),
+  warnEl: $('selWarn'),
+  selected: state.selected,
+  toastFn: toast,
+  getAccountFn: () => ($('accountSel') ? $('accountSel').value : '')
+});
+
+function keyOf(x){ return WcsMsel.keyOf(x); }
+function renderList(){ mselCtrl.renderList(); }
+function renderChips(){ mselCtrl.renderChips(); }
 
 /* ---------- 账号 ---------- */
 async function loadAccounts(){
@@ -597,7 +659,7 @@ async function loadAccounts(){
     }
     sel.innerHTML = accounts.map(a=>{
       const label = (a.wxid || a.account) + (a.is_current ? '  （当前登录）' : '');
-      return `<option value="${a.account}">${label}</option>`;
+      return `<option value="${escapeHtml(a.account)}">${escapeHtml(label)}</option>`;
     }).join('');
     const cur = accounts.find(a=>a.is_current) || accounts[0];
     sel.value = cur.account;
@@ -615,8 +677,6 @@ async function loadContacts(account){
     const d = await api('/api/contacts?account='+encodeURIComponent(account||''));
     state.groups = d.groups || [];
     state.friends = d.friends || [];
-    $('mGroups').textContent = d.group_count ?? state.groups.length;
-    $('mFriends').textContent = d.friend_count ?? state.friends.length;
     // 账号一致性提示：读某账号 DB ≠ 能给它发消息（发送只能操作当前登录窗口）
     const w = $('accWarn');
     if(d.is_current_login){
@@ -626,73 +686,14 @@ async function loadContacts(account){
       w.textContent = `注意：当前微信窗口登录的不是这个账号（窗口登录：${d.current_account || '未知'}）。`
         + `可以浏览该账号的群和好友，但实际发送只会发到当前登录的账号，请先在微信里切换登录。`;
     }
-    renderList();
-    renderChips();
+    mselCtrl.setContacts(state.groups, state.friends, {
+      group_count: d.group_count,
+      friend_count: d.friend_count
+    });
   }catch(e){
-    $('mselList').innerHTML = '<div class="msel-empty">读取失败：'+e.message+'</div>';
+    $('mselList').innerHTML = '<div class="msel-empty">读取失败：'+escapeHtml(e.message)+'</div>';
     toast('读取联系人失败：'+e.message);
   }
-}
-
-function renderList(){
-  const kw = ($('mselSearch').value || '').trim().toLowerCase();
-  const match = x => !kw || (x.name||'').toLowerCase().includes(kw) || (x.username||'').toLowerCase().includes(kw);
-  const gs = state.groups.filter(match);
-  // 好友可能上万：无搜索词时默认不渲染，避免 DOM 膨胀；输入关键词后再显示
-  const allFs = state.friends.filter(match);
-  const fs = kw ? allFs.slice(0, 300) : [];
-  let html = '';
-  if(gs.length){
-    html += '<div class="msel-group">群聊 · '+gs.length+'</div>';
-    html += gs.map(g=>itemHtml(g,'group')).join('');
-  }
-  if(kw){
-    if(fs.length){
-      const more = allFs.length - fs.length;
-      html += '<div class="msel-group">好友 · '+allFs.length
-        + (more>0 ? `（显示前 ${fs.length} 个）` : '') + '</div>';
-      html += fs.map(f=>itemHtml(f,'friend')).join('');
-    }
-  }else if(state.friends.length){
-    html += '<div class="msel-group">好友 · '+state.friends.length+'（在上方输入关键词后显示）</div>';
-  }
-  if(!html) html = '<div class="msel-empty">没有匹配项</div>';
-  $('mselList').innerHTML = html;
-  $('mselList').querySelectorAll('input[type=checkbox]').forEach(cb=>{
-    cb.addEventListener('change', ()=>{
-      const key = cb.dataset.key;
-      const obj = [...state.groups, ...state.friends].find(x=>keyOf(x)===key);
-      if(cb.checked) state.selected.set(key, obj); else state.selected.delete(key);
-      renderChips();
-    });
-  });
-}
-function keyOf(x){ return x.kind+'::'+x.username; }
-function itemHtml(x, kind){
-  const key = keyOf(x);
-  const on = state.selected.has(key) ? 'checked' : '';
-  const tag = kind==='group'
-    ? `<span class="tag g">群 ${x.member_count||0}</span>`
-    : `<span class="tag">好友</span>`;
-  const nm = escapeHtml(x.name || x.username);
-  return `<label class="msel-item"><input type="checkbox" data-key="${key}" ${on}>
-    <span class="nm">${nm}</span>${tag}</label>`;
-}
-
-function renderChips(){
-  const chips = $('chips');
-  const arr = [...state.selected.values()];
-  $('mSelected').textContent = arr.length;
-  $('mselText').textContent = arr.length ? `已选 ${arr.length} 个目标` : '点击选择群聊或好友…';
-  if(!arr.length){ chips.innerHTML=''; return; }
-  chips.innerHTML = arr.map(x=>{
-    const k = keyOf(x);
-    return `<span class="chip ${x.kind==='group'?'g':''}">${escapeHtml(x.name||x.username)}
-      <span class="x" data-key="${k}">×</span></span>`;
-  }).join('');
-  chips.querySelectorAll('.x').forEach(el=>{
-    el.addEventListener('click', ()=>{ state.selected.delete(el.dataset.key); renderChips(); renderList(); });
-  });
 }
 
 /* ---------- 消息池 ---------- */
@@ -1496,15 +1497,28 @@ async function loadAuto(){
 }
 
 async function saveAutoTargets(){
-  const targets = [...state.selected.values()].map(x=>({name:x.name, username:x.username}));
-  if(!targets.length) return toast('请先在上方勾选群/好友');
+  const account = $('accountSel').value;
   try{
+    const pre = await WcsMsel.preflightValidateTargets({
+      selected: state.selected,
+      account: account,
+      apiFn: api
+    });
+    if(!pre.ok){
+      if(pre.empty) return toast('请先在上方勾选群/好友');
+      mselCtrl.showWarn(pre.invalid, pre.error);
+      return toast(pre.error);
+    }
+    mselCtrl.clearWarn();
     const r = await api('/api/auto/targets', {method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({targets})});
+      body: JSON.stringify({account, targets: pre.validTargets})});
     toast(`已保存 ${r.saved} 个目标为自动任务`);
     await loadAuto();
-  }catch(e){ toast('保存失败：'+e.message); }
+  }catch(e){
+    if(e && e.data && Array.isArray(e.data.invalid)) mselCtrl.showWarn(e.data.invalid, e.message);
+    toast('保存失败：'+e.message);
+  }
 }
 
 async function autoRunNow(){
@@ -1767,13 +1781,38 @@ function testNotification(){
 /* ---------- 生成计划 ---------- */
 async function genPlan(opts){
   const silent = !!(opts && opts.silent);   // start() 里重建时不要弹「计划已生成」
-  const targets = [...state.selected.values()].map(x=>({name:x.name, username:x.username, kind:x.kind}));
-  if(!targets.length){ toast('请先选择至少一个目标'); return null; }
+  const account = $('accountSel').value;
+  let targets = [];
+  try{
+    const pre = await WcsMsel.preflightValidateTargets({
+      selected: state.selected,
+      account: account,
+      apiFn: api
+    });
+    if(!pre.ok){
+      state.plan = null;
+      if(pre.empty){
+        toast(pre.error);
+      }else{
+        mselCtrl.showWarn(pre.invalid, pre.error);
+        toast(pre.error);
+      }
+      return null;
+    }
+    mselCtrl.clearWarn();
+    targets = pre.validTargets;
+  }catch(e){
+    state.plan = null;
+    if(e && e.data && Array.isArray(e.data.invalid)) mselCtrl.showWarn(e.data.invalid, e.message);
+    if(!silent) toast('目标校验失败：' + e.message);
+    return null;
+  }
+
   const body = {
-    targets: targets.map(t=>t.name),
+    targets: targets,
     rounds: +$('rounds').value, per_round: +$('perRound').value,
     interval_min: +$('iMin').value, interval_max: +$('iMax').value,
-    account: $('accountSel').value,
+    account: account,
     media: mediaSpec()
   };
   // 启用编排时带上调度参数，后端走「绝对时间 + 双波次」模式
@@ -1853,6 +1892,7 @@ async function genPlan(opts){
       // 重建失败必须把旧计划作废 —— 否则 start() 会拿着上一次的计划开跑，
       // 正是「补了文字却只发素材」那类问题的根源。
       state.plan = null;
+      if(e && e.data && Array.isArray(e.data.invalid)) mselCtrl.showWarn(e.data.invalid, e.message);
       if(!silent) toast('生成计划失败：' + e.message);
       return;
     }
@@ -1878,25 +1918,27 @@ async function start(){
   }
 
   const tlist = state.plan._targets || [...state.selected.values()]
-    .map(x=>({name:x.name, username:x.username}));
+    .map(x=>({name:x.name, username:x.username, kind:x.kind}));
   if(!tlist.length){ $('startBtn').disabled = false; return toast('请先选择目标'); }
 
+  state.plan.target_entries = tlist;
+  const byName = {};
+  const dupNames = new Set();
+  tlist.forEach(t=>{
+    if(Object.prototype.hasOwnProperty.call(byName, t.name)) dupNames.add(t.name);
+    else byName[t.name] = t.username;
+  });
+
   if(state.plan.mode === 'campaign'){
-    // 编排模式：事件表已由后端定好时间与内容，**不要重建**。
-    // 只补一张「群名 -> wxid」表，执行器靠它按 wxid 精确发送。
-    const byName = {};
-    tlist.forEach(t=>{ byName[t.name] = t.username; });
-    state.plan.username_of = byName;
+    // 编排模式：事件表已由后端按条目绑定 username，这里仅补充无重名冲突的 username_of 兼容字段
+    state.plan.username_of = Object.assign({}, state.plan.username_of || {}, byName);
   }else{
-    // 老模式：把目标对象（含 wxid）绑定到每个 pair。
-    // 注意必须**展开原 pair 再覆盖**，否则 media_path / media_first 会被丢掉
-    // （之前就是这样，导致从界面走素材发送失效）。
+    // 老模式：保留后端已绑定的 per-pair username（避免重名覆盖），仅对缺失项兜底
     state.plan.assignments = (state.plan.assignments||[]).map(a=>({...a,
       pairs: a.pairs.map((pr,i)=>{
-        const t = tlist[i % tlist.length];
-        return Object.assign({}, pr, {
-          target: t.name, username: t.username, text: pr.text,
-        });
+        if(pr.username) return pr;
+        const fallback = (!dupNames.has(pr.target) && byName[pr.target]) ? byName[pr.target] : (tlist[i % tlist.length]||{}).username;
+        return Object.assign({}, pr, { username: fallback || '' });
       })}));
   }
 
@@ -1906,10 +1948,14 @@ async function start(){
   }
   try{
     await api('/api/start', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({plan: state.plan, account: $('accountSel').value})});
+      body: JSON.stringify({plan: state.plan, account: $('accountSel').value, targets: tlist})});
     toast('已开始执行');
     startPolling();
-  }catch(e){ $('startBtn').disabled=false; toast('启动失败：'+e.message); }
+  }catch(e){
+    $('startBtn').disabled=false;
+    if(e && e.data && Array.isArray(e.data.invalid)) mselCtrl.showWarn(e.data.invalid, e.message);
+    toast('启动失败：'+e.message);
+  }
 }
 async function stop(){
   try{ await api('/api/stop', {method:'POST'}); toast('已请求停止'); }catch(e){ toast(e.message); }
@@ -1935,6 +1981,15 @@ async function pollStatus(){
     $('stopBtn').disabled = !s.running;
     $('startBtn').disabled = s.running;
     renderLogs(s.logs||[]);
+    // 实例面板的运行态跟随 status 变化（发送中/空闲），不必等 checkWechat 轮询
+    try{
+      const accts = s.accounts || {};
+      const rows = $('instList').children;
+      if(rows && rows.length){
+        // 与 /api/wechat 的顺序对齐：按渲染顺序逐行刷新运行态
+        api('/api/wechat').then(w=>renderInstances(w.instances||[])).catch(()=>{});
+      }
+    }catch(e){ /* 面板不存在时忽略 */ }
     if(!s.running && state.polling && done>0){ clearInterval(state.polling); state.polling=null; }
   }catch(e){ /* 忽略轮询错误 */ }
 }
@@ -1953,29 +2008,42 @@ async function checkWechat(){
   try{
     const w = await api('/api/wechat');
     $('wxWarn').style.display = w.found ? 'none' : 'block';
+    renderInstances(w.instances || []);
     return w.found;
   }catch(e){ return false; }
 }
 
-/* ---------- 事件绑定 ---------- */
-$('mselBtn').addEventListener('click', ()=>{
-  const p = $('mselPanel'), b = $('mselBtn');
-  p.classList.toggle('open'); b.classList.toggle('open');
-  if(p.classList.contains('open')) $('mselSearch').focus();
-});
-document.addEventListener('click', e=>{
-  if(!$('msel').contains(e.target)){
-    $('mselPanel').classList.remove('open'); $('mselBtn').classList.remove('open');
+/* ---------- 双微信实例面板 ---------- */
+let lastInstHtml = '';
+function renderInstances(insts){
+  const panel = $('instPanel');
+  if(!panel) return;
+  if(!insts || !insts.length){
+    panel.style.display = 'none';
+    lastInstHtml = '';
+    return;
   }
-});
-$('mselSearch').addEventListener('input', renderList);
-$('selNone').addEventListener('click', ()=>{ state.selected.clear(); renderChips(); renderList(); });
-$('selAllGroups').addEventListener('click', ()=>{
-  state.groups.forEach(g=>state.selected.set(keyOf(g), g));
-  renderChips(); renderList();
-});
+  const html = insts.map((it, i)=>{
+    const nick = it.nickname || it.wxid || ('微信窗口 ' + (i+1));
+    const acc = it.account || '';
+    const bound = it.bound !== false && acc;
+    const running = !!it.running;
+    return `<div class="inst-row" style="animation-delay:${(i*0.05).toFixed(2)}s">
+      <span class="inst-dot${running ? ' busy' : ''}"></span>
+      <span class="inst-name" title="${escapeHtml(acc)}">${escapeHtml(nick)}</span>
+      ${running ? '<span class="inst-tag warn">发送中</span>' : '<span class="inst-tag ok">空闲</span>'}
+      ${bound ? '<span class="inst-tag">已绑定</span>'
+              : '<span class="inst-tag warn">未识别账号</span>'}
+    </div>`;
+  }).join('');
+  panel.style.display = 'block';
+  if(html !== lastInstHtml){ $('instList').innerHTML = html; lastInstHtml = html; }
+}
+
+/* ---------- 事件绑定 ---------- */
+// 多选下拉与框选/全选事件已由 mselCtrl 统一绑定
 $('accountSel').addEventListener('change', e=>{
-  state.selected.clear(); renderChips();
+  mselCtrl.clearAll();
   loadContacts(e.target.value);
 });
 $('saveMsgs').addEventListener('click', saveMessages);

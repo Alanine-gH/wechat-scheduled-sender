@@ -707,8 +707,15 @@ def _ui_one(engine, group: str, nicks: List[str], pages: int,
     baseline = {w["hwnd"] for w in wechat_windows()}
 
     engine.ensure_alive()
-    if not engine.open_chat(group):
-        out["error"] = engine.last_open_error or "打开会话失败"
+    opened_res = engine.open_chat(group)
+    opened = opened_res[0] if isinstance(opened_res, tuple) else bool(opened_res)
+    open_err = (
+        opened_res[1]
+        if isinstance(opened_res, tuple) and len(opened_res) > 1
+        else engine.last_open_error
+    )
+    if not opened:
+        out["error"] = open_err or "打开会话失败"
         return out
 
     # 1) 右上角三个点

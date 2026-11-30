@@ -89,30 +89,88 @@ def _check_wechat_window() -> Dict[str, Any]:
         S.init_com()
     except Exception:
         pass
-    hwnd = S.find_wechat_window()
-    if not hwnd:
+    if hasattr(S, "find_wechat_windows"):
+        wins = S.find_wechat_windows()
+    else:
+        h = S.find_wechat_window()
+        wins = [{"hwnd": h, "pid": 0, "rect": (0, 0, 0, 0)}] if h else []
+    if not wins:
         return {"status": ERROR, "detail": "没找到微信窗口",
                 "hint": "确认微信已登录且窗口没有最小化到托盘；"
                         "若用的是新版本微信，可能是控件树变化导致识别失败"}
+
+    bindings: List[Dict[str, Any]] = []
+    bind_ok = False
     try:
-        import win32gui
-        rect = win32gui.GetWindowRect(hwnd)
-        w, h = rect[2] - rect[0], rect[3] - rect[1]
+        import contacts as C
+        bindings = C.bind_wechat_instances(windows=wins)
+        bind_ok = True
     except Exception:
-        w = h = 0
-    return {"status": OK, "detail": "hwnd=%s 尺寸=%dx%d" % (hwnd, w, h)}
+        bindings = []
+
+    by_hwnd = {b.get("hwnd"): b for b in bindings}
+    parts: List[str] = []
+    for w in wins:
+        hwnd = w.get("hwnd")
+        pid = w.get("pid") or 0
+        rect = w.get("rect")
+        if not rect:
+            try:
+                import win32gui
+                rect = win32gui.GetWindowRect(hwnd)
+            except Exception:
+                rect = (0, 0, 0, 0)
+        rw, rh = rect[2] - rect[0], rect[3] - rect[1]
+        b = by_hwnd.get(hwnd)
+        if b and b.get("bound"):
+            acc_label = b.get("account") or b.get("wxid") or "已绑定"
+            parts.append("hwnd=%s pid=%s 尺寸=%dx%d 账号=%s" % (hwnd, pid, rw, rh, acc_label))
+        elif bind_ok:
+            parts.append("hwnd=%s pid=%s 尺寸=%dx%d 未绑定账号" % (hwnd, pid, rw, rh))
+        else:
+            parts.append("hwnd=%s pid=%s 尺寸=%dx%d" % (hwnd, pid, rw, rh))
+
+    if bind_ok and bindings:
+        bound_cnt = sum(1 for b in bindings if b.get("bound"))
+        if bound_cnt < len(bindings):
+            return {
+                "status": WARN,
+                "detail": "发现 %d 个微信窗口（%d/%d 已绑定账号）：%s"
+                          % (len(wins), bound_cnt, len(bindings), "；".join(parts)),
+                "hint": "部分窗口未匹配到本地账号数据库，请确认该微信已登录并检查「微信数据目录」或管理员权限是否一致",
+                "instances": bindings,
+            }
+        return {
+            "status": OK,
+            "detail": "发现 %d 个微信窗口：%s" % (len(wins), "；".join(parts)),
+            "instances": bindings,
+        }
+    return {"status": OK, "detail": "；".join(parts)}
 
 
 def _check_wechat_version() -> Dict[str, Any]:
     import sender as S
+    proc_count = 0
+    try:
+        import psutil
+        for p in psutil.process_iter(["name", "exe"]):
+            try:
+                if (p.info.get("name") or "").lower().startswith("weixin") and p.info.get("exe"):
+                    proc_count += 1
+            except Exception:
+                continue
+    except Exception:
+        proc_count = 0
+
     ver = S.detect_wechat_version()
     if not ver:
         return {"status": WARN, "detail": "未能识别微信版本",
                 "hint": "不影响使用，但版本变化是「突然发不出去」最常见的原因"}
     verified = ver in getattr(S, "VERIFIED_WECHAT_VERSIONS", ())
+    proc_suffix = ("（%d 个进程）" % proc_count) if proc_count > 1 else ""
     if verified:
-        return {"status": OK, "detail": "微信 %s（已验证）" % ver}
-    return {"status": WARN, "detail": "微信 %s（未在已验证列表里）" % ver,
+        return {"status": OK, "detail": "微信 %s（已验证）%s" % (ver, proc_suffix)}
+    return {"status": WARN, "detail": "微信 %s（未在已验证列表里）%s" % (ver, proc_suffix),
             "hint": "大概率仍可用，但若控件树检查失败，请把版本号反馈以便适配"}
 
 
@@ -123,18 +181,48 @@ def _check_uia() -> Dict[str, Any]:
         S.init_com()
     except Exception:
         pass
-    hwnd = S.find_wechat_window()
-    if not hwnd:
+    if hasattr(S, "find_wechat_windows"):
+        wins = S.find_wechat_windows()
+    else:
+        h = S.find_wechat_window()
+        wins = [{"hwnd": h}] if h else []
+    if not wins:
         return {"status": ERROR, "detail": "没有窗口可检查（见上一项）"}
-    ok = False
-    try:
-        S.wake_accessibility(hwnd)
-        ok = S._uia_ready(hwnd, timeout=6.0)
-    except Exception as exc:
-        return {"status": ERROR, "detail": "控件树检查出错：%s" % exc,
+
+    ready_hwnds: List[int] = []
+    failed_hwnds: List[int] = []
+    last_exc: Optional[Exception] = None
+    for w in wins:
+        hwnd = int(w["hwnd"])
+        ok = False
+        try:
+            S.wake_accessibility(hwnd)
+            ok = S._uia_ready(hwnd, timeout=6.0)
+        except Exception as exc:
+            last_exc = exc
+            ok = False
+        if ok:
+            ready_hwnds.append(hwnd)
+        else:
+            failed_hwnds.append(hwnd)
+
+    if len(ready_hwnds) == len(wins):
+        detail = (
+            "微信控件树可正常读取"
+            if len(wins) == 1
+            else "发现 %d 个微信窗口，控件树均已就绪" % len(wins)
+        )
+        return {"status": OK, "detail": detail}
+    if ready_hwnds:
+        return {
+            "status": WARN,
+            "detail": "%d/%d 个微信窗口控件树就绪（未就绪 hwnd=%s）"
+                      % (len(ready_hwnds), len(wins), ",".join(str(h) for h in failed_hwnds)),
+            "hint": "请把未就绪的微信窗口从托盘点开保持可见后重试",
+        }
+    if last_exc is not None:
+        return {"status": ERROR, "detail": "控件树检查出错：%s" % last_exc,
                 "hint": "见 docs/排查记录-微信4.2.0.11控件树失效.md"}
-    if ok:
-        return {"status": OK, "detail": "微信控件树可正常读取"}
     return {"status": ERROR, "detail": "控件树无法实体化（读不到界面元素）",
             "hint": "这是「打开会话失败」最常见的原因。"
                     "重启微信后重试；仍不行请把微信版本与本文档一起反馈"}
@@ -173,15 +261,33 @@ def _check_wxdir(data_dir: str = "") -> Dict[str, Any]:
 
 def _check_database(account: Optional[str] = None) -> Dict[str, Any]:
     import contacts as C
-    db = C.get_db(account)
-    groups = C.list_groups(account)
-    friends = C.list_friends(account)
-    if not groups and not friends:
-        return {"status": WARN, "detail": "数据库可读，但没读到任何群/好友",
+    target_accounts: List[Optional[str]] = []
+    if account:
+        target_accounts = [account]
+    else:
+        try:
+            accs = C.list_local_accounts()
+            active = [a["account"] for a in (accs or []) if a.get("is_current") and a.get("account")]
+            target_accounts = active if active else [None]
+        except Exception:
+            target_accounts = [None]
+
+    details: List[str] = []
+    any_nonempty = False
+    for acc in target_accounts:
+        db = C.get_db(acc)
+        groups = C.list_groups(acc)
+        friends = C.list_friends(acc)
+        if groups or friends:
+            any_nonempty = True
+        details.append(
+            "账号 %s：%d 个群 / %d 个好友"
+            % (getattr(db, "account", acc or "?"), len(groups), len(friends))
+        )
+    if not any_nonempty:
+        return {"status": WARN, "detail": "数据库可读，但没读到任何群/好友（%s）" % "；".join(details),
                 "hint": "确认当前登录账号；刚登录的账号可能要等微信同步完通讯录"}
-    return {"status": OK,
-            "detail": "账号 %s：%d 个群 / %d 个好友"
-                      % (getattr(db, "account", "?"), len(groups), len(friends))}
+    return {"status": OK, "detail": "；".join(details)}
 
 
 def _check_gate_cache() -> Dict[str, Any]:

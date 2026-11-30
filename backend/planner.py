@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import datetime as _dt
 import random
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import campaign as _campaign
 import scheduler as _scheduler
@@ -112,9 +113,41 @@ def load_messages_detail(path: str, mode: Optional[str] = None) -> Dict[str, Any
     return {"text": text, "messages": msgs, "count": len(msgs), "mode": used}
 
 
+def _normalize_target_entries(
+    targets: Any,
+    target_entries: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[List[Dict[str, str]], List[str]]:
+    """把目标列表（字符串或 {name, username, kind} 字典）统一归一化。
+
+    返回 ``(entries, names)``，其中 ``entries`` 保留每个目标各自的 ``username``，
+    即使多个联系人同名也不会在字典映射里互相覆盖。
+    """
+    source = target_entries if target_entries is not None else targets
+    entries: List[Dict[str, str]] = []
+    names: List[str] = []
+    for t in (source or []):
+        if isinstance(t, dict):
+            name = str(t.get("name") or t.get("target") or "").strip()
+            username = str(t.get("username") or "").strip()
+            kind = str(t.get("kind") or "").strip()
+        elif isinstance(t, str):
+            name = t.strip()
+            username = ""
+            kind = ""
+        else:
+            name = str(t or "").strip()
+            username = ""
+            kind = ""
+        if not name:
+            continue
+        entries.append({"name": name, "username": username, "kind": kind})
+        names.append(name)
+    return entries, names
+
+
 def build_plan(
     messages: List[str],
-    targets: List[str],
+    targets: List[Any],
     seed_date: Optional[str] = None,
     rounds: int = DEFAULT_ROUNDS,
     per_round: int = DEFAULT_PER_ROUND,
@@ -122,6 +155,7 @@ def build_plan(
     interval_max: float = DEFAULT_INTERVAL_MAX,
     media_by_target: Optional[Dict[str, List[str]]] = None,
     media_first: bool = True,
+    target_entries: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """生成当日发送计划。
 
@@ -135,12 +169,13 @@ def build_plan(
     第 r 轮取 pool[(r-1) % len(pool)]，这样多轮时素材会轮换。
     ``media_first`` 决定素材与文字的先后。
     """
+    entries, names = _normalize_target_entries(targets, target_entries)
     seed_date = seed_date or _dt.date.today().isoformat()
     rng = random.Random(seed_date)  # 种子 = 日期，稳定可复现
 
     per_round = int(per_round or 0)
     if per_round <= 0:
-        per_round = max(1, len(targets))
+        per_round = max(1, len(names))
     rounds = max(1, int(rounds or 1))
     media_by_target = media_by_target or {}
 
@@ -166,44 +201,55 @@ def build_plan(
     # 把每轮消息轮转分配给目标（随机起点，保证每个目标都被覆盖），
     # 并给每一条消息分配随机等待时间。
     assignments: List[Dict[str, Any]] = []
-    tcount = max(1, len(targets))
+    tcount = max(1, len(entries))
     first_send = True
     media_count = 0
     for pr in plan_rounds:
         rng2 = random.Random("%s|%d" % (seed_date, pr.index))
         start = rng2.randrange(tcount)
         pairs = []
-        for i, msg in enumerate(pr.messages):
-            tgt = targets[(start + i) % tcount]
-            if first_send:
-                wait = 0.0            # 第一条立即发
-                first_send = False
-            else:
-                wait = delay_rng.uniform(interval_min, interval_max) * 60.0
-            pool = media_by_target.get(tgt) or []
-            media_path = ""
-            if pool:
-                media_path = pool[(pr.index - 1) % len(pool)]
-                media_count += 1
-            pairs.append({
-                "target": tgt,
-                "text": msg,
-                "media_path": media_path,
-                "media_first": bool(media_first),
-                "delay_seconds": round(wait, 2),
-            })
+        if entries:
+            for i, msg in enumerate(pr.messages):
+                entry = entries[(start + i) % len(entries)]
+                tgt = entry["name"]
+                uname = entry["username"]
+                if first_send:
+                    wait = 0.0            # 第一条立即发
+                    first_send = False
+                else:
+                    wait = delay_rng.uniform(interval_min, interval_max) * 60.0
+                pool = (
+                    (media_by_target.get(uname) if uname else None)
+                    or media_by_target.get(tgt)
+                    or []
+                )
+                media_path = ""
+                if pool:
+                    media_path = pool[(pr.index - 1) % len(pool)]
+                    media_count += 1
+                pairs.append({
+                    "target": tgt,
+                    "username": uname,
+                    "text": msg,
+                    "media_path": media_path,
+                    "media_first": bool(media_first),
+                    "delay_seconds": round(wait, 2),
+                })
         pr.delay_seconds = sum(p["delay_seconds"] for p in pairs)
         assignments.append({"index": pr.index, "pairs": pairs})
 
     total = sum(len(a["pairs"]) for a in assignments)
     total_seconds = sum(pp["delay_seconds"] for a in assignments for pp in a["pairs"])
+    username_of = {e["name"]: e["username"] for e in entries if e.get("username")}
 
     return {
         "seed_date": seed_date,
         "rounds": rounds,
         "per_round": per_round,
-        "targets": targets,
-        "target_count": len(targets),
+        "targets": names,
+        "target_entries": entries,
+        "username_of": username_of,
+        "target_count": len(names),
         "message_pool": len(messages),
         "total_messages": total,
         "media_count": media_count,
@@ -217,7 +263,7 @@ def build_plan(
 # ---------------------------------------------------------------------------
 # 内容编排计划（绝对时间 + 双波次剧本）
 # ---------------------------------------------------------------------------
-def build_campaign_plan(targets: List[str],
+def build_campaign_plan(targets: List[Any],
                         campaign_obj,
                         day: Optional[_dt.date] = None,
                         start_at: str = _scheduler.DEFAULT_START_AT,
@@ -234,7 +280,8 @@ def build_campaign_plan(targets: List[str],
                         window_end: Optional[str] = "22:00",
                         data_dir: str = "",
                         media_first: bool = True,
-                        now: Optional[_dt.datetime] = None) -> Dict[str, Any]:
+                        now: Optional[_dt.datetime] = None,
+                        target_entries: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """生成「按星期内容 + 固定时间 + 双波次」的投放计划。
 
     与 `build_plan` 的区别：这里产出的是**绝对时间事件表**
@@ -245,28 +292,47 @@ def build_campaign_plan(targets: List[str],
     ``run_cap`` > 0 时截断事件总数（防手滑一次发太多）。
     启用 ``enforce_window`` 时，落在时段外的事件会被剔除并记录原因。
     """
+    entries, names = _normalize_target_entries(targets, target_entries)
     day = day or (now or _dt.datetime.now()).date()
     media_by_target = media_by_target or {}
 
     # 先按「暂停 / 降频」过滤：这类目标今天根本不该发，
-# 放在上限过滤之前，省得把额度浪费在已经不投的群上
+    # 放在上限过滤之前，省得把额度浪费在已经不投的群上
     mode_skipped: Dict[str, str] = {}
     if data_dir:
-        targets, mode_skipped = _targets.filter_targets(data_dir, targets, day)
+        names, mode_skipped = _targets.filter_targets(data_dir, names, day)
 
     # 频次过滤：达到本周/本日上限的群本轮跳过
     skipped: List[str] = []
     skip_detail: Dict[str, str] = {}
     if data_dir and (weekly_cap > 0 or daily_cap > 0):
-        skip_detail = _scheduler.skip_reasons(targets, data_dir, weekly_cap,
+        skip_detail = _scheduler.skip_reasons(names, data_dir, weekly_cap,
                                               daily_cap, day)
-        allowed = _scheduler.filter_by_caps(targets, data_dir, weekly_cap,
+        allowed = _scheduler.filter_by_caps(names, data_dir, weekly_cap,
                                             daily_cap, day)
-        skipped = [t for t in targets if t not in allowed]
-        targets = allowed
+        skipped = [t for t in names if t not in allowed]
+        names = allowed
+
+    # 按过滤后保留下来的 names 顺序重建对应的条目，保留重名目标各自的 username
+    by_name_q: Dict[str, deque] = {}
+    for e in entries:
+        by_name_q.setdefault(e["name"], deque()).append(e)
+    surviving_entries: List[Dict[str, str]] = []
+    for nm in names:
+        q = by_name_q.get(nm)
+        if q:
+            surviving_entries.append(q.popleft())
+        else:
+            surviving_entries.append({"name": nm, "username": "", "kind": ""})
+
+    by_name_surv: Dict[str, List[Dict[str, str]]] = {}
+    for e in surviving_entries:
+        by_name_surv.setdefault(e["name"], []).append(e)
+    main_idx: Dict[str, int] = {}
+    hook_idx: Dict[str, int] = {}
 
     events = _scheduler.build_events(
-        targets, campaign_obj, day=day, start_at=start_at,
+        names, campaign_obj, day=day, start_at=start_at,
         interval_min=interval_min, interval_max=interval_max,
         hook_delay_min=hook_delay_min, hook_days=hook_days,
         media_by_target=media_by_target,
@@ -275,21 +341,30 @@ def build_campaign_plan(targets: List[str],
         window_start=window_start, window_end=window_end,
     )
 
-    # 时段外事件先剔除（带原因），再逐个序列化
+    # 时段外事件先剔除（带原因），再逐个序列化，同时绑定逐条 username
     out_events: List[Dict[str, Any]] = []
     window_skipped: List[Dict[str, str]] = []
     for e in events:
+        tgt = e["target"]
+        ev_kind = e["kind"]
+        idx_map = hook_idx if ev_kind == "hook" else main_idx
+        cur_i = idx_map.get(tgt, 0)
+        idx_map[tgt] = cur_i + 1
+        cands = by_name_surv.get(tgt) or []
+        ev_username = cands[cur_i]["username"] if cur_i < len(cands) else ""
+
         if e.get("skip_reason"):
             window_skipped.append({
-                "target": e["target"], "kind": e["kind"],
+                "target": tgt, "kind": ev_kind,
                 "at": e["at"].isoformat(timespec="seconds"),
                 "reason": e["skip_reason"],
             })
             continue
         out_events.append({
             "at": e["at"].isoformat(timespec="seconds"),
-            "target": e["target"],
-            "kind": e["kind"],
+            "target": tgt,
+            "username": ev_username,
+            "kind": ev_kind,
             "text": e["text"],
             "media_path": e.get("media_path") or "",
             # 必须跟随用户的「素材与文字顺序」设置。
@@ -313,6 +388,7 @@ def build_campaign_plan(targets: List[str],
         span = (last - first).total_seconds()
 
     camp = campaign_obj
+    username_of = {e["name"]: e["username"] for e in surviving_entries if e.get("username")}
     return {
         "mode": "campaign",
         "seed_date": day.isoformat(),
@@ -321,8 +397,10 @@ def build_campaign_plan(targets: List[str],
         "start_at": start_at,
         "hook_delay_minutes": hook_delay_min,
         "hook_today": bool(hook_count),
-        "targets": targets,
-        "target_count": len(targets),
+        "targets": names,
+        "target_entries": surviving_entries,
+        "username_of": username_of,
+        "target_count": len(names),
         "skipped_by_cap": skipped,
         "skipped_detail": skip_detail,
         "skipped_by_mode": mode_skipped,

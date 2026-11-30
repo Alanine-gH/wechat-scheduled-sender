@@ -39,7 +39,12 @@ async function api(path, opts){
   if(API_TOKEN) headers['X-Token'] = API_TOKEN;
   const r = await fetch(API_BASE + path, Object.assign({}, opts, {headers}));
   const j = await r.json().catch(() => ({}));
-  if(!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+  if(!r.ok){
+    const err = new Error(j.error || ('HTTP ' + r.status));
+    err.status = r.status;
+    err.data = j;
+    throw err;
+  }
   return j;
 }
 

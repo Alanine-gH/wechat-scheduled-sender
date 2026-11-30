@@ -33,8 +33,13 @@ def _path(data_dir: str) -> str:
 
 
 def load_task(data_dir: str) -> Dict[str, Any]:
-    """自动任务状态：目标名单 + 最近执行日 + 最近一次结果。"""
-    out: Dict[str, Any] = {"targets": [], "last_run_day": "", "last_run_at": 0,
+    """自动任务状态：目标名单 + 最近执行日 + 最近一次结果。
+
+    accounts 是双微信模式的目标分组（[{account, targets}, ...]）；
+    targets 保留为全部账号目标的并集，兼容旧的展示与 due() 判断。
+    """
+    out: Dict[str, Any] = {"targets": [], "accounts": [],
+                           "last_run_day": "", "last_run_at": 0,
                            "last_result": "", "last_error": ""}
     try:
         with open(_path(data_dir), "r", encoding="utf-8") as f:
@@ -104,7 +109,7 @@ def due(now: Optional[_dt.datetime] = None,
 
     if not cfg.get("auto_enabled"):
         return False, "未启用自动运行"
-    if not (task.get("targets") or []):
+    if not ((task.get("targets") or []) or (task.get("accounts") or [])):
         return False, "自动任务还没有保存目标名单"
 
     today = now.date().isoformat()

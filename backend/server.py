@@ -22,6 +22,7 @@
 """
 from __future__ import annotations
 
+import copy
 import datetime
 import json
 import os
@@ -30,7 +31,7 @@ import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, List
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
 # 兼容 embeddable / 隔离模式的 Python：
@@ -66,7 +67,7 @@ import settings as settings_mod  # noqa: E402
 import targets as targets_mod  # noqa: E402
 import update as update_mod  # noqa: E402
 import wxdir  # noqa: E402
-from sender import SendEngine, find_wechat_window  # noqa: E402
+from sender import SendEngine, find_wechat_window, INTERACTION_LOCK  # noqa: E402
 
 ROOT = userdata.data_root()
 DATA_DIR = userdata.sub(userdata.DIR_DATA)
@@ -144,17 +145,200 @@ def write_settings(**kw) -> Dict[str, Any]:
 
 
 class Runtime:
+    """全局运行时状态：聚合视图 + 按账号槽位。
+
+    双微信需求前这里是全局单任务模型（一个 running/progress/thread），
+    第二个账号 /api/start 会被 409 挡掉。现在每个账号一个槽位，
+    各自独立 running/progress/logs/引擎线程；RT.running / RT.progress /
+    RT.logs 保留为**聚合视图**（任一账号在跑 = running；progress = 各槽
+    求和），这样 _send_one / _run_events 等几十处内部引用不用改。
+
+    注意聚合的局限：日志聚合后各账号的进度百分比展示用的是全局总数，
+    前端按账号展示时必须读 accounts[account]。
+    """
+
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.running = False
-        self.thread = None
-        self.logs: list = []
-        self.progress = {"round": 0, "total_rounds": 0, "sent": 0, "total": 0, "failed": 0}
+        self.slots: Dict[str, Dict[str, Any]] = {}
         self.plan = None
-        self.started_at = None
+        self.logs: list = []
+        # 执行线程绑定的槽位必须用 threading.local：HTTP 线程和多个
+        # 发送线程并发，实例属性会让 A 线程的收尾写到 B 线程的槽位。
+        self._tls = threading.local()
+    # ---- 槽位管理 -------------------------------------------------
+    def slot(self, account: Optional[str]) -> Dict[str, Any]:
+        """取（并按需建）一个账号槽位。account=None 时用 '' 作主槽位。"""
+        key = (account or "").strip()
+        with self.lock:
+            st = self.slots.get(key)
+            if st is None:
+                st = {
+                    "account": key,
+                    "running": False,
+                    "thread": None,
+                    "plan": None,
+                    "started_at": None,
+                    "progress": {"round": 0, "total_rounds": 0,
+                                 "sent": 0, "total": 0, "failed": 0},
+                    "logs": [],
+                    "last_error": "",
+                }
+                self.slots[key] = st
+            return st
 
-    def log(self, level: str, msg: str) -> None:
+    def slot_of_thread(self) -> Optional[Dict[str, Any]]:
+        """当前线程绑定的槽位（无绑定返回 None，如 HTTP 线程）。"""
+        return getattr(self._tls, "slot", None)
+
+    # ---- 聚合视图（兼容旧的 RT.running / RT.progress 引用）--------
+    @property
+    def running(self) -> bool:
+        with self.lock:
+            return any(s["running"] for s in self.slots.values())
+
+    @running.setter
+    def running(self, v: bool) -> None:
+        # 兼容旧写法 RT.running = True/False：
+        #   执行线程（已 bind_thread）→ 只动自己的槽位；
+        #   未绑定线程（旧测试/外部控制）→ True 落到默认槽位 ''，
+        #   False 关掉全部槽位（等价旧全局急停语义）。
+        st = getattr(self._tls, "slot", None)
+        if st is not None:
+            st["running"] = bool(v)
+            return
+        if v:
+            self.slot("")["running"] = True
+        else:
+            with self.lock:
+                for s in self.slots.values():
+                    s["running"] = False
+
+    @property
+    def progress(self) -> Dict[str, Any]:
+        with self.lock:
+            agg = {"round": 0, "total_rounds": 0, "sent": 0,
+                   "total": 0, "failed": 0}
+            for s in self.slots.values():
+                for k in agg:
+                    agg[k] += int(s["progress"].get(k) or 0)
+            return agg
+
+    def progress_add(self, key: str, delta: int = 1) -> None:
+        """执行线程内对进度做 += ：必须写进本线程槽位。
+
+        不能用 ``RT.progress["sent"] += 1``——getter 返回的是聚合的
+        **临时副本**，加在副本上就丢了。执行线程已 bind_thread，
+        这里直接写槽位。
+        """
+        st = getattr(self._tls, "slot", None)
+        if st is not None:
+            st["progress"][key] = int(st["progress"].get(key) or 0) + delta
+
+    @progress.setter
+    def progress(self, v: Dict[str, Any]) -> None:
+        st = getattr(self._tls, "slot", None)
+        if st is not None:
+            st["progress"].update(v or {})
+        else:
+            # 未绑定线程的旧写法：落到默认槽位
+            self.slot("").get("progress", {}).update(v or {})
+
+    @property
+    def started_at(self):
+        with self.lock:
+            vals = [s["started_at"] for s in self.slots.values()
+                    if s["running"] and s["started_at"]]
+            return min(vals) if vals else None
+
+    @started_at.setter
+    def started_at(self, v) -> None:
+        st = getattr(self._tls, "slot", None)
+        if st is not None:
+            st["started_at"] = v
+        else:
+            self.slot("")["started_at"] = v
+
+    @property
+    def thread(self):
+        st = getattr(self._tls, "slot", None)
+        return st["thread"] if st else None
+
+    @thread.setter
+    def thread(self, t) -> None:
+        st = getattr(self._tls, "slot", None)
+        if st is not None:
+            st["thread"] = t
+        else:
+            self.slot("")["thread"] = t
+
+    def bind_thread(self, account: Optional[str]) -> Dict[str, Any]:
+        """执行线程开头调用：把当前线程绑到某账号槽位。
+
+        旧代码靠模块级 RT.running 判断「我在跑吗」，双账号并发时
+        会互相踩（A 的收尾把 B 的 running 关掉）。线程局部绑定后，
+        RT.running = False 只影响自己。
+        """
+        st = self.slot(account)
+        self._tls.slot = st
+        st["running"] = True
+        st["started_at"] = time.time()
+        return st
+
+    def unbind_thread(self) -> None:
+        st = getattr(self._tls, "slot", None)
+        if st is not None:
+            st["running"] = False
+            st["thread"] = None
+
+    def running_of(self, account: Optional[str]) -> bool:
+        key = (account or "").strip()
+        with self.lock:
+            st = self.slots.get(key)
+            return bool(st and st["running"])
+
+    def stop_account(self, account: Optional[str]) -> bool:
+        """请求停某个账号；account 为空 = 全部。返回是否有账号被请求停止。"""
+        with self.lock:
+            if not (account or "").strip():
+                hit = False
+                for s in self.slots.values():
+                    if s["running"]:
+                        s["running"] = False
+                        hit = True
+                return hit
+            s = self.slots.get((account or "").strip())
+            if s and s["running"]:
+                s["running"] = False
+                return True
+            return False
+
+    def snapshot(self, account: Optional[str] = None) -> Dict[str, Any]:
+        """/api/status 的 accounts 视图。account 给定则只看那一个。"""
+        with self.lock:
+            def view(s: Dict[str, Any]) -> Dict[str, Any]:
+                return {
+                    "running": s["running"],
+                    "started_at": s["started_at"],
+                    "progress": dict(s["progress"]),
+                    "logs": list(s["logs"][-120:]),
+                    "last_error": s["last_error"],
+                }
+            if account is not None:
+                key = (account or "").strip()
+                s = self.slots.get(key)
+                return {key: view(s)} if s else {}
+            return {k: view(s) for k, s in self.slots.items()}
+
+    # ---- 日志：全局聚合 + 落槽位 ----------------------------------
+    def log(self, level: str, msg: str, account: Optional[str] = None) -> None:
         item = {"time": time.strftime("%H:%M:%S"), "level": level, "msg": msg}
+        st = getattr(self._tls, "slot", None)
+        tgt = st if st is not None else (
+            self.slots.get((account or "").strip()) if account else None)
+        if tgt is not None:
+            tgt["logs"].append(item)
+            if len(tgt["logs"]) > 300:
+                tgt["logs"] = tgt["logs"][-300:]
         with self.lock:
             self.logs.append(item)
             if len(self.logs) > 500:
@@ -168,6 +352,12 @@ class Runtime:
 
 
 RT = Runtime()
+
+
+def _slot_progress() -> Dict[str, Any]:
+    """当前线程槽位的进度字典；未绑定（HTTP 线程等）回退主槽位 ''。"""
+    st = getattr(RT._tls, "slot", None)
+    return (st if st is not None else RT.slot(""))["progress"]
 
 # 「我的群消息」过程接进统一运行日志（前端 #logs 面板 + run-YYYYMMDD.log）。
 # 之前它只更新界面上那一行 pill，运行日志面板永远空着，用户以为没在跑。
@@ -245,7 +435,7 @@ def _send_one(engine, display: str, wxid, text: str, shot_dir: str,
         pass
 
     if ok:
-        RT.progress["sent"] += 1
+        RT.progress_add("sent")
         t = "已校验" if res.get("verified") or res.get("media_verified") else "未回读"
         extra = ""
         mp = pair.get("media_path")
@@ -265,7 +455,7 @@ def _send_one(engine, display: str, wxid, text: str, shot_dir: str,
             pass
         return "ok"
 
-    RT.progress["failed"] += 1
+    RT.progress_add("failed")
     RT.log("ERROR", "发送失败（已试 %d 次）-> %s : %s"
            % (attempts, display, res.get("error")))
     # 落盘登记，避免「程序一关就不知道哪些没发出去」
@@ -287,8 +477,8 @@ def _run_events(engine, plan: dict) -> List[str]:
     返回：**主文案发送成功**的目标列表（供每日/每周上限记账）。
     """
     events = plan.get("events") or []
-    RT.progress.update({"total": len(events), "sent": 0, "failed": 0,
-                        "total_rounds": 1, "round": 1})
+    _slot_progress().update({"total": len(events), "sent": 0, "failed": 0,
+                             "total_rounds": 1, "round": 1})
     RT.log("INFO", "===== 内容编排模式：%d 个事件，起始 %s ====="
            % (len(events), plan.get("start_at")))
 
@@ -341,13 +531,13 @@ def _run_events(engine, plan: dict) -> List[str]:
             # 跟随事件自带的顺序设置（原来硬编码 True，界面选择被忽略）
             "media_first": bool(ev.get("media_first", True)),
         }
-        wxid = (plan.get("username_of") or {}).get(ev.get("target") or "")
+        wxid = ev.get("username") or (plan.get("username_of") or {}).get(ev.get("target") or "")
         kind = ev.get("kind") or "main"
         label = {"main": "[主文案]", "hook": "[钩子]"}.get(kind, "")
         status = _send_one(engine, ev.get("target") or "", wxid,
                            ev.get("text") or "", SHOT_DIR, pair,
                            kind=kind, kind_label=label, cfg=cfg)
-        RT.progress["round"] = 1
+        _slot_progress()["round"] = 1
         if status == "cancel":
             RT.log("WARN", "已停止：中断于 %s" % ev.get("target"))
             break
@@ -512,38 +702,83 @@ def _retry_run() -> bool:
         "retry": True,
         "start_at": "补发",
     }
-    RT.logs = []
     RT.plan = plan
     RT.log("INFO", "开始补发 %d 条失败记录" % len(events))
     th = threading.Thread(target=_run_plan, args=(plan,), daemon=True)
-    RT.thread = th
+    RT.slot(None)["thread"] = th
     th.start()
     return True
 
 
-def _auto_run(task: dict) -> bool:
+def _auto_run(task: dict, run_now: bool = False) -> bool:
     """自动运行的执行入口：建计划 + 起线程跑。返回是否真的触发了执行。
 
     由 AutoRunner 调用。守护只负责判断「该不该跑」，建计划和发送在这里 ——
     这样 autorun 模块不依赖 server 的任何内部实现。
+
+    双微信：task 里带 ``accounts=[{account, targets}, ...]`` 时逐账号
+    各建一份计划并行执行（每账号独立引擎与槽位）；旧的单 targets 结构
+    走 account=None 主槽位，行为不变。
+    run_now=True：界面「立即跑一轮」，事件从当前时间开始排。
     """
+    dual = task.get("accounts")
+    if isinstance(dual, list) and dual:
+        started_any = False
+        for grp in dual:
+            acc = (grp.get("account") or "").strip() or None
+            entries = [t for t in (grp.get("targets") or []) if t.get("name")]
+            if not entries:
+                RT.log("WARN", "自动运行[%s]：目标名单为空，跳过" % (acc or "默认"))
+                continue
+            if RT.running_of(acc):
+                RT.log("WARN", "自动运行[%s]：该账号已有任务在跑，跳过"
+                       % (acc or "默认"))
+                continue
+            plan = _build_auto_plan(entries, acc, run_now=run_now)
+            if not plan:
+                continue
+            _spawn_plan(plan, acc)
+            started_any = True
+        return started_any
+
     if RT.running:
         return False
     entries = [t for t in (task.get("targets") or []) if t.get("name")]
     if not entries:
         RT.log("WARN", "自动运行：目标名单为空，跳过")
         return False
-    targets = [t["name"] for t in entries]
-
-    if not find_wechat_window():
-        RT.log("WARN", "自动运行：未找到微信窗口（可能未登录），本轮跳过")
+    plan = _build_auto_plan(entries, None, run_now=run_now)
+    if not plan:
         return False
+    _spawn_plan(plan, None)
+    return True
+
+
+def _build_auto_plan(entries: List[Dict[str, Any]],
+                     account: Optional[str],
+                     run_now: bool = False) -> Optional[Dict[str, Any]]:
+    """为自动运行构建一份计划；失败/为空返回 None 并写日志。
+
+    run_now=True（界面「立即跑一轮」）：start_at 取当前时间，
+    事件从 now+20s 开始排 —— 不等每天设定的 20:00（那是到点自动
+    运行的语义；run-now 是给用户验证配置用的，等 17 小时毫无意义）。
+    """
+    tag = "[%s]" % (account or "默认")
+
+    live = _live_window_for(account)
+    if live is None:
+        RT.log("WARN", "自动运行%s：未找到%s的微信窗口（可能未登录），本轮跳过"
+               % (tag, "账号 %s " % account if account else "微信"))
+        return None
 
     cfg = schedule_config()
+    if run_now:
+        cfg = dict(cfg)
+        cfg["start_at"] = datetime.datetime.now().strftime("%H:%M")
     camp = campaign_mod.load_campaign(CAMPAIGN_FILE)
     try:
         plan = planner.build_campaign_plan(
-            targets=targets, campaign_obj=camp,
+            targets=entries, campaign_obj=camp,
             start_at=cfg["start_at"],
             interval_min=cfg["interval_min"], interval_max=cfg["interval_max"],
             hook_delay_min=cfg["hook_delay_minutes"], hook_days=cfg["hook_days"],
@@ -555,8 +790,8 @@ def _auto_run(task: dict) -> bool:
             data_dir=DATA_DIR,
         )
     except Exception as exc:
-        RT.log("ERROR", "自动运行建计划失败：%s" % exc)
-        return False
+        RT.log("ERROR", "自动运行%s建计划失败：%s" % (tag, exc))
+        return None
 
     # 按名字绑 wxid，执行器靠它精确发送
     plan["username_of"] = {t["name"]: t.get("username") for t in entries}
@@ -565,17 +800,43 @@ def _auto_run(task: dict) -> bool:
     if not plan.get("events"):
         why = plan.get("blocked_reason") or (
             "所有目标都达到上限" if plan.get("skipped_by_cap") else "没有可发的事件")
-        RT.log("WARN", "自动运行：本轮没有要发的内容（%s）" % why)
-        return False
+        RT.log("WARN", "自动运行%s：本轮没有要发的内容（%s）" % (tag, why))
+        return None
+    return plan
 
-    RT.logs = []
-    RT.plan = plan
-    RT.log("INFO", "自动运行开始：%d 个事件，覆盖 %d 个目标"
-           % (plan["total_messages"], plan["target_count"]))
-    th = threading.Thread(target=_run_plan, args=(plan,), daemon=True)
-    RT.thread = th
+
+def _live_window_for(account: Optional[str]) -> Optional[int]:
+    """账号 → 在线窗口 hwnd；account=None 时取任一在线窗口。
+
+    account 模式先按 PID 密码学绑定精确匹配；绑定探测拿不到（本机无
+    微信 / wechatauto 缺失 / 测试 patch 了 find_wechat_window）时回退
+    全局窗口查找 —— 单微信机器上「只有一个窗口」本身就是唯一账号，
+    语义等价且让 /api/start 的窗口检查在测试里可被替换。
+    """
+    try:
+        if not account:
+            return find_wechat_window()
+        try:
+            for b in contacts_mod.bind_wechat_instances():
+                if b.get("bound") and b.get("account") == account and b.get("hwnd"):
+                    return int(b["hwnd"])
+        except Exception:
+            pass
+        return find_wechat_window()
+    except Exception:
+        pass
+    return None
+
+
+def _spawn_plan(plan: Dict[str, Any], account: Optional[str]) -> None:
+    """起一个执行线程跑 plan（自动运行/补发共用）。"""
+    st = RT.slot(account)
+    RT.log("INFO", "自动运行%s开始：%d 个事件，覆盖 %d 个目标"
+           % ("[%s]" % account if account else "",
+              plan["total_messages"], plan["target_count"]))
+    th = threading.Thread(target=_run_plan, args=(plan, account), daemon=True)
+    st["thread"] = th
     th.start()
-    return True
 
 
 AUTORUN = autorun_mod.AutoRunner(
@@ -589,18 +850,141 @@ AUTORUN = autorun_mod.AutoRunner(
 INBOX_POLLER = InboxPoller(DATA_DIR, log=lambda lvl, msg: RT.log(lvl, msg))
 
 
-def _run_plan(plan: dict) -> None:
-    RT.running = True
-    RT.started_at = time.time()
+def _start_jobs(jobs: List[Dict[str, Any]],
+                filter_invalid: bool = False) -> Tuple[int, Dict[str, Any]]:
+    """jobs 契约的批量启动：先全量预检，通过后逐个起线程。
+
+    预检包含与单 job /api/start 相同的两道闸：
+      1. 联系人可查性（validate_contacts）；
+      2. 在线窗口绑定（_live_window_for，未登录账号直接 400）。
+    任何一个 job 失败且未开 filter_invalid → 整体 400，一个都不启动。
+    全部通过 → 每个账号起一条执行线程。
+    """
+    if not isinstance(jobs, list) or not jobs:
+        return 400, {"ok": False, "error": "jobs 为空"}
+
+    prepared = []
+    all_invalid: List[Dict[str, Any]] = []
+    for j in jobs:
+        if not isinstance(j, dict):
+            return 400, {"ok": False, "error": "jobs 元素必须是对象"}
+        acc = (j.get("account") or "").strip() or None
+        plan = j.get("plan") or {}
+        if not plan or not (plan.get("assignments") or plan.get("events")):
+            return 400, {"ok": False,
+                         "error": "job 计划为空（account=%s）" % (acc or "?")}
+
+        extracted = []
+        seen_keys = set()
+        u_map = plan.get("username_of") or {}
+        if plan.get("mode") == "campaign" or plan.get("events"):
+            for ev in (plan.get("events") or []):
+                nm = str(ev.get("target") or "").strip()
+                un = str(ev.get("username") or u_map.get(nm) or "").strip()
+                k = (nm, un)
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    extracted.append({"name": nm, "username": un})
+        else:
+            for rnd in (plan.get("assignments") or []):
+                for pr in (rnd.get("pairs") or []):
+                    nm = str(pr.get("target") or "").strip()
+                    un = str(pr.get("username") or u_map.get(nm) or "").strip()
+                    k = (nm, un)
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        extracted.append({"name": nm, "username": un})
+
+        val = contacts_mod.validate_contacts(acc, extracted)
+        if val["invalid"] and not filter_invalid:
+            return 400, {
+                "ok": False,
+                "error": val["summary"] or ("账号 %s 存在不可定位的联系人"
+                                            % (acc or "?")),
+                "invalid": val["invalid"],
+            }
+        all_invalid.extend(val["invalid"])
+        if _live_window_for(acc) is None:
+            return 400, {
+                "ok": False,
+                "error": "未找到%s的微信窗口，请先登录微信"
+                         % ("账号 %s " % acc if acc else "微信"),
+            }
+        prepared.append((acc, plan, val))
+
+    started: List[Dict[str, Any]] = []
+    for acc, plan, val in prepared:
+        plan = copy.deepcopy(plan)
+        u_map = plan.get("username_of") or {}
+        vmap = {v["username"]: v for v in val["valid"] if v.get("username")}
+        if plan.get("mode") == "campaign" or plan.get("events"):
+            for ev in (plan.get("events") or []):
+                m = vmap.get(str(ev.get("username")
+                                 or u_map.get(ev.get("target")) or ""))
+                if m:
+                    ev["target"] = m["name"]
+                    ev["username"] = m["username"]
+        else:
+            for rnd in (plan.get("assignments") or []):
+                for pr in (rnd.get("pairs") or []):
+                    m = vmap.get(str(pr.get("username")
+                                 or u_map.get(pr.get("target")) or ""))
+                    if m:
+                        pr["target"] = m["name"]
+                        pr["username"] = m["username"]
+        if acc is None:
+            RT.plan = plan
+        st = RT.slot(acc)
+        t = threading.Thread(target=_run_plan, args=(plan, acc), daemon=True)
+        st["thread"] = t
+        t.start()
+        started.append({"account": acc, "ok": True})
+
+    return 200, {"ok": True, "started": started,
+                 "filtered_out": all_invalid}
+
+
+def _run_plan(plan: dict, account: Optional[str] = None,
+              engine=None) -> None:
+    """执行一份计划。account 给定时绑定该账号槽位并按账号建引擎。
+
+    双账号并发是这次改造的核心：每个账号一个槽位（独立 running/progress/
+    logs）+ 一个专属 interaction_lock（剪贴板/前台互斥仍跨实例全局，
+    由 sender.INTERACTION_LOCK 兜底；实例锁让「等待间隔不互相阻塞」，
+    引擎内的退避睡眠已在锁外，临界区仍互斥）。
+    """
+    st = RT.bind_thread(account)
     try:
-        # 把「是否已请求停止」透给引擎：一次发送最长几十秒，
-        # 只在两条之间判停止会导致「点了停止还在发」（实测停了还在跑 42 秒）。
-        engine = SendEngine(should_stop=lambda: not RT.running)
-        RT.log("INFO", "已连接微信窗口 hwnd=%s" % engine.hwnd)
+        if engine is None:
+            # 把「是否已请求停止」透给引擎：一次发送最长几十秒，
+            # 只在两条之间判停止会导致「点了停止还在发」（实测停了还在跑 42 秒）。
+            #
+            # 锁的选择：必须用**全局** INTERACTION_LOCK，不能用 per-instance
+            # 锁。ShowWindow / SetForegroundWindow / SendKeys 是 OS 全局
+            # 副作用（前台窗口只有一根，剪贴板只有一块），两个引擎并发
+            # 进入临界区会互相抢前台，E2E 的 CONCURRENCY_VIOLATION 监控
+            # 会直接判违规。「等待间隔不互相阻塞」由「退避睡眠在锁外」
+            # 保证（send_to/ensure_alive 已把 sleep 移出锁外），不需要
+            # 靠分离锁来实现。
+            engine = SendEngine(
+                account=account,
+                interaction_lock=INTERACTION_LOCK,
+                should_stop=lambda: not st["running"])
+        RT.log("INFO", "已连接微信窗口 hwnd=%s%s"
+               % (engine.hwnd,
+                  ("（账号 %s）" % account) if account else ""))
+        plan["_slot"] = st
+        _execute_plan(engine, plan)
     except Exception as exc:
-        RT.log("ERROR", "初始化发送引擎失败: %s" % exc)
-        RT.running = False
-        return
+        RT.log("ERROR", "执行异常: %s" % exc)
+        st["last_error"] = str(exc)
+    finally:
+        RT.unbind_thread()
+
+
+def _execute_plan(engine, plan: dict) -> None:
+    """真正跑计划（_run_plan 的执行体，便于引擎注入测试）。"""
+    st = plan["_slot"]
 
     # 内容编排模式：按绝对时间事件表跑
     if plan.get("mode") == "campaign" and plan.get("events"):
@@ -610,7 +994,7 @@ def _run_plan(plan: dict) -> None:
         except Exception as exc:
             RT.log("ERROR", "执行异常: %s" % exc)
         RT.log("INFO", "任务结束。成功 %d / 失败 %d" %
-               (RT.progress["sent"], RT.progress["failed"]))
+               (st["progress"]["sent"], st["progress"]["failed"]))
         # 记账供每日/每周上限统计。
         # 只记**主文案真的发成功**的群：按计划里所有目标一律记账会让
         # 失败的群也消耗额度，次数一多就莫名其妙被上限挡住。
@@ -624,7 +1008,6 @@ def _run_plan(plan: dict) -> None:
             _housekeep("任务结束")
         except Exception:
             pass
-        RT.running = False
         return
 
     rounds = plan.get("assignments") or []
@@ -632,18 +1015,18 @@ def _run_plan(plan: dict) -> None:
     fail_streak_limit = int(cfg.get("max_fail_streak") or 0)
     fail_streak = 0
     total = sum(len(r["pairs"]) for r in rounds)
-    RT.progress.update({"total": total, "sent": 0, "failed": 0,
-                        "total_rounds": len(rounds), "round": 0})
+    st["progress"].update({"total": total, "sent": 0, "failed": 0,
+                           "total_rounds": len(rounds), "round": 0})
 
     for idx, rnd in enumerate(rounds):
-        if not RT.running:
+        if not st["running"]:
             RT.log("WARN", "收到停止指令，终止执行")
             break
-        RT.progress["round"] = rnd["index"]
+        st["progress"]["round"] = rnd["index"]
         RT.log("INFO", "===== 第 %d 轮开始（%d 条）=====" % (rnd["index"], len(rnd["pairs"])))
 
         for pair in rnd["pairs"]:
-            if not RT.running:
+            if not st["running"]:
                 break
 
             # 相邻两次发送之间的随机等待（种子=日期，当天可复现）
@@ -652,10 +1035,10 @@ def _run_plan(plan: dict) -> None:
                 nxt = pair.get("target")
                 RT.log("INFO", "等待 %.1f 分钟后发送 -> %s" % (wait_s / 60.0, nxt))
                 slept = 0.0
-                while slept < wait_s and RT.running:
+                while slept < wait_s and st["running"]:
                     time.sleep(min(2.0, wait_s - slept))
                     slept += 2.0
-                if not RT.running:
+                if not st["running"]:
                     break
 
             display = pair.get("target")
@@ -677,8 +1060,7 @@ def _run_plan(plan: dict) -> None:
             time.sleep(1.2)
 
     RT.log("INFO", "任务结束。成功 %d / 失败 %d" %
-           (RT.progress["sent"], RT.progress["failed"]))
-    RT.running = False
+           (st["progress"]["sent"], st["progress"]["failed"]))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -765,16 +1147,36 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"accounts": contacts_mod.list_local_accounts()})
             if p == "/api/contacts":
                 acc = (q.get("account") or [None])[0]
-                return self._json(contacts_mod.get_contacts(acc))
+                check_live = (q.get("check_live") or ["0"])[0].lower() in ("1", "true", "yes")
+                return self._json(contacts_mod.get_contacts(acc, check_live_uia=check_live))
             if p == "/api/messages":
                 return self._json(planner.load_messages_detail(MESSAGES_FILE, read_mode()))
             if p == "/api/status":
-                with RT.lock:
-                    return self._json({"running": RT.running, "progress": RT.progress,
-                                       "logs": RT.logs[-120:]})
+                return self._json({"running": RT.running,
+                                   "progress": RT.progress,
+                                   "accounts": RT.snapshot(),
+                                   "logs": RT.logs[-120:]})
             if p == "/api/wechat":
-                h = find_wechat_window()
-                return self._json({"found": bool(h), "hwnd": h})
+                # 双微信契约：instances 列出全部在线窗口及其账号绑定。
+                # ok=True 表示「检测流程本身成功」——0 个窗口也算成功
+                # （found=False / count=0），这样前端和测试能区分
+                # 「检测失败」和「确实没登录」。
+                try:
+                    insts = contacts_mod.bind_wechat_instances()
+                    for it in insts:
+                        it["running"] = RT.running_of(it.get("account"))
+                    ok = True
+                    err = ""
+                except Exception as exc:
+                    insts, ok, err = [], True, str(exc)
+                live = [i for i in insts if i.get("hwnd")]
+                return self._json({
+                    "ok": ok, "error": err,
+                    "found": bool(live),
+                    "count": len(live),
+                    "hwnd": live[0]["hwnd"] if live else None,
+                    "instances": insts,
+                })
             if p == "/api/campaign":
                 # 内容编排预览：各天引导语、正文、钩子 + 当前调度配置 + 本周计数
                 detail = campaign_mod.load_campaign_detail(CAMPAIGN_FILE)
@@ -948,9 +1350,69 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "count": detail["count"],
                                    "mode": detail["mode"]})
 
+            if p == "/api/contacts/validate":
+                body = body or {}
+                raw_targets = body.get("targets")
+                if raw_targets is None:
+                    raw_targets = []
+                res = contacts_mod.validate_contacts(
+                    body.get("account"),
+                    raw_targets,
+                    check_live_uia=bool(body.get("check_live", False)),
+                )
+                return self._json(res, 200)
+
             if p == "/api/plan":
+                body = body or {}
                 msgs = planner.load_messages(MESSAGES_FILE, read_mode())
-                targets = body.get("targets") or []
+                raw_targets = body.get("targets")
+                account = body.get("account")
+                filter_invalid = bool(body.get("filter_invalid", False))
+                check_live = bool(body.get("check_live", False))
+
+                if raw_targets is None or (isinstance(raw_targets, (list, tuple)) and len(raw_targets) == 0):
+                    return self._json({
+                        "ok": False,
+                        "error": "请先选择至少一个目标",
+                        "invalid": [],
+                    }, 400)
+                if not isinstance(raw_targets, (list, tuple)):
+                    val_err = contacts_mod.validate_contacts(
+                        account, raw_targets, check_live_uia=check_live
+                    )
+                    return self._json({
+                        "ok": False,
+                        "error": val_err["summary"],
+                        "invalid": val_err["invalid"],
+                    }, 400)
+
+                val = contacts_mod.validate_contacts(
+                    account, raw_targets, check_live_uia=check_live
+                )
+                if val["invalid"] and not filter_invalid:
+                    return self._json({
+                        "ok": False,
+                        "error": val["summary"],
+                        "invalid": val["invalid"],
+                    }, 400)
+                if not val["valid"]:
+                    return self._json({
+                        "ok": False,
+                        "error": "过滤无效联系人后没有可用目标：" + val["summary"],
+                        "invalid": val["invalid"],
+                        "filtered_out": val["invalid"],
+                    }, 400)
+
+                valid_entries = [
+                    {
+                        "name": v["name"],
+                        "username": v["username"],
+                        "kind": v.get("kind") or "",
+                    }
+                    for v in val["valid"]
+                ]
+                target_names = [v["name"] for v in valid_entries]
+
                 # 合规校验：方案风控 1 要求群内不得出现违规开票暗示。
                 # 在生成计划时就拦，别等发出去才发现。
                 # 编排模式还要带上引导语与钩子（它们也是要发出去的内容）。
@@ -974,7 +1436,7 @@ class Handler(BaseHTTPRequestHandler):
                 media_spec = body.get("media") or {}
                 media_items = []
                 media_by_target: Dict[str, List[str]] = {}
-                if media_spec and targets:
+                if media_spec and target_names:
                     try:
                         media_items = media_mod.collect(media_spec)
                     except Exception:
@@ -984,7 +1446,9 @@ class Handler(BaseHTTPRequestHandler):
                         seed = None
                         if mode == "shuffle":
                             seed = int(time.strftime("%Y%m%d"))
-                        assign = media_mod.assign(media_items, targets, mode=mode, seed=seed)
+                        assign = media_mod.assign(
+                            media_items, target_names, mode=mode, seed=seed
+                        )
                         media_by_target = {
                             k: [x.path for x in v] for k, v in assign.items()
                         }
@@ -1010,7 +1474,7 @@ class Handler(BaseHTTPRequestHandler):
                                   else cfg["run_cap"])
                     run_days = body.get("run_days") or cfg.get("run_days") or []
                     plan = planner.build_campaign_plan(
-                        targets=targets,
+                        targets=valid_entries,
                         campaign_obj=camp,
                         start_at=start_at,
                         interval_min=float(body.get("interval_min")
@@ -1052,11 +1516,18 @@ class Handler(BaseHTTPRequestHandler):
                     plan["media"] = media_mod.describe(media_items) if media_items else None
                     plan["campaign_file"] = camp_path
                     plan["guard"] = guard_hits
+                    plan["filtered_out"] = val["invalid"]
+                    if account:
+                        plan["account"] = account
                     RT.plan = plan
-                    return self._json({"ok": True, "plan": plan})
+                    return self._json({
+                        "ok": True,
+                        "plan": plan,
+                        "filtered_out": val["invalid"],
+                    })
 
                 plan = planner.build_plan(
-                    messages=msgs, targets=targets,
+                    messages=msgs, targets=valid_entries,
                     rounds=int(body.get("rounds") or planner.DEFAULT_ROUNDS),
                     per_round=int(body.get("per_round") or planner.DEFAULT_PER_ROUND),
                     interval_min=float(body.get("interval_min") or planner.DEFAULT_INTERVAL_MIN),
@@ -1066,8 +1537,15 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 plan["media"] = media_mod.describe(media_items) if media_items else None
                 plan["guard"] = guard_hits
+                plan["filtered_out"] = val["invalid"]
+                if account:
+                    plan["account"] = account
                 RT.plan = plan
-                return self._json({"ok": True, "plan": plan})
+                return self._json({
+                    "ok": True,
+                    "plan": plan,
+                    "filtered_out": val["invalid"],
+                })
 
             if p == "/api/guard":
                 # 单独校验一段文本（界面里"改完先查一下"用）
@@ -1106,26 +1584,112 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/auto/targets":
                 # 保存自动任务的目标名单（含 wxid，执行时要精确发送）
                 body = body or {}
-                entries = []
-                for t in (body.get("targets") or []):
-                    if isinstance(t, dict) and t.get("name"):
-                        entries.append({"name": t["name"],
-                                        "username": t.get("username") or ""})
-                    elif isinstance(t, str) and t:
-                        entries.append({"name": t, "username": ""})
+                check_live = bool(body.get("check_live", False))
+                filter_invalid = bool(body.get("filter_invalid", False))
+                dual_groups = body.get("accounts")
+
+                # 双微信模式：accounts=[{account, targets}, ...]
+                if isinstance(dual_groups, list) and dual_groups:
+                    saved_groups, all_invalid = [], []
+                    for grp in dual_groups:
+                        acc = (grp.get("account") or "").strip()
+                        raw = grp.get("targets")
+                        if raw is None or (
+                                isinstance(raw, (list, tuple)) and not raw):
+                            continue
+                        val = contacts_mod.validate_contacts(
+                            acc, raw, check_live_uia=check_live)
+                        all_invalid.extend(val["invalid"])
+                        if val["invalid"] and not filter_invalid:
+                            return self._json({
+                                "ok": False,
+                                "error": ("账号 %s：%s" % (acc, val["summary"]))
+                                if acc else val["summary"],
+                                "invalid": val["invalid"],
+                            }, 400)
+                        if not val["valid"]:
+                            continue
+                        saved_groups.append({
+                            "account": acc,
+                            "targets": [{"name": v["name"],
+                                         "username": v["username"]}
+                                        for v in val["valid"]],
+                        })
+                    if not saved_groups:
+                        return self._json({
+                            "ok": False,
+                            "error": "过滤无效联系人后没有可用目标",
+                            "invalid": all_invalid,
+                            "filtered_out": all_invalid,
+                        }, 400)
+                    autorun_mod.save_task(DATA_DIR, accounts=saved_groups,
+                                          targets=[
+                                              t for g in saved_groups
+                                              for t in g["targets"]])
+                    return self._json({"ok": True,
+                                       "accounts": len(saved_groups),
+                                       "invalid": all_invalid,
+                                       "filtered_out": all_invalid,
+                                       **AUTORUN.status()})
+
+                raw_targets = body.get("targets")
+                if raw_targets is None or (isinstance(raw_targets, (list, tuple)) and len(raw_targets) == 0):
+                    return self._json({
+                        "ok": False,
+                        "error": "目标名单为空",
+                        "invalid": [],
+                    }, 400)
+                if not isinstance(raw_targets, (list, tuple)):
+                    val_err = contacts_mod.validate_contacts(
+                        body.get("account"),
+                        raw_targets,
+                        check_live_uia=check_live,
+                    )
+                    return self._json({
+                        "ok": False,
+                        "error": val_err["summary"],
+                        "invalid": val_err["invalid"],
+                    }, 400)
+                val = contacts_mod.validate_contacts(
+                    body.get("account"),
+                    raw_targets,
+                    check_live_uia=check_live,
+                )
+                if val["invalid"] and not filter_invalid:
+                    return self._json({
+                        "ok": False,
+                        "error": val["summary"],
+                        "invalid": val["invalid"],
+                    }, 400)
+                if not val["valid"]:
+                    return self._json({
+                        "ok": False,
+                        "error": "过滤无效联系人后没有可用目标：" + val["summary"],
+                        "invalid": val["invalid"],
+                        "filtered_out": val["invalid"],
+                    }, 400)
+                entries = [
+                    {"name": v["name"], "username": v["username"]}
+                    for v in val["valid"]
+                ]
                 autorun_mod.save_task(DATA_DIR, targets=entries)
-                return self._json({"ok": True, "saved": len(entries),
-                                   **AUTORUN.status()})
+                return self._json({
+                    "ok": True,
+                    "saved": len(entries),
+                    "filtered_out": val["invalid"],
+                    **AUTORUN.status(),
+                })
 
             if p == "/api/auto/run-now":
                 # 立刻按自动任务的配置跑一轮（用于验证，不等时间点）
                 task = autorun_mod.load_task(DATA_DIR)
-                if not (task.get("targets") or []):
+                if not ((task.get("targets") or [])
+                        or (task.get("accounts") or [])):
                     return self._json({"ok": False,
                                        "error": "自动任务还没有目标，请先保存名单"}, 400)
                 if RT.running:
                     return self._json({"ok": False, "error": "已有任务在执行"}, 409)
-                fired = _auto_run(task)
+                fired = _auto_run(task, run_now=True)
                 if not fired:
                     return self._json({"ok": False,
                                        "error": "未能启动（详见运行日志）"}, 500)
@@ -1327,23 +1891,185 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(r, 200 if r.get("ok") else 500)
 
             if p == "/api/start":
-                if RT.running:
-                    return self._json({"ok": False, "error": "任务已在运行中"}, 409)
+                body = body or {}
+                # jobs 契约（双微信批量启动）：[{account, plan}, ...]
+                # 语义：先对全部 job 做预检，任何一个 invalid 且未开 filter
+                # 就整体 400（一个都不启动）；通过后逐个起线程。
+                jobs = body.get("jobs")
+                if isinstance(jobs, list):
+                    if not jobs:
+                        return self._json({"ok": False, "error": "jobs 为空"}, 400)
+                    code, res = _start_jobs(
+                        jobs, filter_invalid=bool(body.get("filter_invalid", False)))
+                    return self._json(res, code)
                 plan = body.get("plan") or RT.plan
+                account = (body.get("account") or plan.get("account") or "").strip() or None
+                # 409 只挡「同一个账号重复启动」；另一个账号可以同时跑
+                # （双微信并发是 v2.0.5 的核心需求）。
+                if RT.running_of(account):
+                    return self._json(
+                        {"ok": False,
+                         "error": ("账号 %s 的任务已在运行中" % account)
+                         if account else "任务已在运行中"},
+                        409)
                 if not plan or not (plan.get("assignments") or plan.get("events")):
                     return self._json({"ok": False, "error": "计划为空"}, 400)
-                if not find_wechat_window():
-                    return self._json({"ok": False, "error": "未找到微信窗口，请先登录微信"}, 400)
-                RT.logs = []
-                t = threading.Thread(target=_run_plan, args=(plan,), daemon=True)
-                RT.thread = t
+
+                # 先做联系人可查性与存在性预检（在 find_wechat_window 之前，保证无窗口环境也能拦截）
+                extracted = []
+                seen_keys = set()
+                u_map = plan.get("username_of") or {}
+                if plan.get("mode") == "campaign" or plan.get("events"):
+                    for ev in (plan.get("events") or []):
+                        nm = str(ev.get("target") or "").strip()
+                        un = str(ev.get("username") or u_map.get(nm) or "").strip()
+                        k = (nm, un)
+                        if k not in seen_keys:
+                            seen_keys.add(k)
+                            extracted.append({"name": nm, "username": un})
+                else:
+                    for rnd in (plan.get("assignments") or []):
+                        for pr in (rnd.get("pairs") or []):
+                            nm = str(pr.get("target") or "").strip()
+                            un = str(pr.get("username") or u_map.get(nm) or "").strip()
+                            k = (nm, un)
+                            if k not in seen_keys:
+                                seen_keys.add(k)
+                                extracted.append({"name": nm, "username": un})
+
+                account = (body.get("account") or plan.get("account") or "").strip() or None
+                filter_invalid = bool(body.get("filter_invalid", False))
+                val = contacts_mod.validate_contacts(
+                    account,
+                    extracted,
+                    check_live_uia=bool(body.get("check_live", False)),
+                )
+                if val["invalid"] and not filter_invalid:
+                    return self._json({
+                        "ok": False,
+                        "error": val["summary"],
+                        "invalid": val["invalid"],
+                    }, 400)
+
+                use_exact_input_map = all("input_username" in v for v in val["valid"])
+                valid_by_input_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+                valid_by_pair: Dict[Tuple[str, str], Dict[str, Any]] = {}
+                valid_by_username: Dict[str, Dict[str, Any]] = {}
+                invalid_no_u: Set[str] = set()
+                valid_by_input: Dict[str, Dict[str, Any]] = {}
+                valid_by_name: Dict[str, Dict[str, Any]] = {}
+                if use_exact_input_map:
+                    for v in val["valid"]:
+                        k = (
+                            str(v.get("input_name") or "").strip(),
+                            str(v.get("input_username") or "").strip(),
+                        )
+                        if k not in valid_by_input_key:
+                            valid_by_input_key[k] = v
+                else:
+                    valid_by_pair = {
+                        (v["name"], v["username"]): v for v in val["valid"]
+                    }
+                    valid_by_username = {
+                        v["username"]: v for v in val["valid"] if v.get("username")
+                    }
+                    invalid_no_u = {
+                        str(it.get("target") or "").strip()
+                        for it in val["invalid"]
+                        if not str(it.get("username") or "").strip()
+                    }
+                    for v in val["valid"]:
+                        inp = str(v.get("input_name") or "").strip()
+                        if inp and inp not in invalid_no_u and inp not in valid_by_input:
+                            valid_by_input[inp] = v
+                        nm_v = str(v.get("name") or "").strip()
+                        if nm_v and nm_v not in valid_by_name:
+                            valid_by_name[nm_v] = v
+                    for v in val["valid"]:
+                        for alt_k in ("remark", "nick_name"):
+                            alt_v = str(v.get(alt_k) or "").strip()
+                            if alt_v and alt_v not in valid_by_name:
+                                valid_by_name[alt_v] = v
+
+                def _resolve_valid(nm: str, un: str) -> Optional[Dict[str, Any]]:
+                    if use_exact_input_map:
+                        return valid_by_input_key.get((nm, un))
+                    if un:
+                        return valid_by_pair.get((nm, un)) or valid_by_username.get(un)
+                    if nm in invalid_no_u:
+                        return None
+                    return valid_by_input.get(nm) or valid_by_name.get(nm)
+
+                plan = copy.deepcopy(plan)
+                if plan.get("mode") == "campaign" or plan.get("events"):
+                    new_events = []
+                    for ev in (plan.get("events") or []):
+                        nm = str(ev.get("target") or "").strip()
+                        un = str(ev.get("username") or u_map.get(nm) or "").strip()
+                        matched = _resolve_valid(nm, un)
+                        if matched is None:
+                            continue
+                        ev["target"] = matched["name"]
+                        ev["username"] = matched["username"]
+                        new_events.append(ev)
+                    plan["events"] = new_events
+                    if not new_events:
+                        return self._json({
+                            "ok": False,
+                            "error": "过滤无效联系人后计划为空",
+                            "invalid": val["invalid"],
+                            "filtered_out": val["invalid"],
+                        }, 400)
+                else:
+                    new_rounds = []
+                    total_pairs = 0
+                    for rnd in (plan.get("assignments") or []):
+                        new_pairs = []
+                        for pr in (rnd.get("pairs") or []):
+                            nm = str(pr.get("target") or "").strip()
+                            un = str(pr.get("username") or u_map.get(nm) or "").strip()
+                            matched = _resolve_valid(nm, un)
+                            if matched is None:
+                                continue
+                            pr["target"] = matched["name"]
+                            pr["username"] = matched["username"]
+                            new_pairs.append(pr)
+                        if new_pairs:
+                            rnd["pairs"] = new_pairs
+                            new_rounds.append(rnd)
+                            total_pairs += len(new_pairs)
+                    plan["assignments"] = new_rounds
+                    if total_pairs == 0:
+                        return self._json({
+                            "ok": False,
+                            "error": "过滤无效联系人后计划为空",
+                            "invalid": val["invalid"],
+                            "filtered_out": val["invalid"],
+                        }, 400)
+
+                live = _live_window_for(account)
+                if live is None:
+                    msg = ("未找到%s的微信窗口，请先登录微信"
+                           % ("账号 %s " % account if account else "微信"))
+                    return self._json({"ok": False, "error": msg}, 400)
+                RT.plan = plan
+                st = RT.slot(account)
+                t = threading.Thread(target=_run_plan, args=(plan, account),
+                                     daemon=True)
+                st["thread"] = t
                 t.start()
-                return self._json({"ok": True})
+                return self._json({"ok": True, "account": account,
+                                   "filtered_out": val["invalid"]})
 
             if p == "/api/stop":
-                RT.running = False
-                RT.log("WARN", "已请求停止")
-                return self._json({"ok": True})
+                # body.account 指定只停该账号；空 = 全部（全局急停）
+                acc = ((body or {}).get("account") or "").strip() or None
+                hit = RT.stop_account(acc)
+                RT.log("WARN", ("已请求停止%s" %
+                       ("账号 %s" % acc if acc else "全部任务"))
+                       + ("（该账号当前未在运行）" if not hit and acc else ""))
+                return self._json({"ok": True, "stopped": bool(hit),
+                                   "account": acc})
 
             return self._send(404, b"not found", "text/plain; charset=utf-8")
         except Exception as exc:

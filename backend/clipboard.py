@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import io
 import os
-from typing import Optional
+import threading
+import time
+from typing import Any, Optional
 
 try:
     import win32clipboard
@@ -18,6 +20,26 @@ try:
 except Exception:  # pragma: no cover
     win32clipboard = None
     win32con = None
+
+# OS-global clipboard / foreground / UIA input mutex shared with sender.py
+INTERACTION_LOCK = threading.RLock()
+
+
+def _resolve_lock(lock: Any = None):
+    return lock if lock is not None else INTERACTION_LOCK
+
+
+def _open_clipboard(retries: int = 3) -> bool:
+    attempts = max(1, int(retries))
+    for idx in range(attempts):
+        try:
+            win32clipboard.OpenClipboard()
+            return True
+        except Exception:
+            if idx + 1 >= attempts:
+                return False
+            time.sleep(0.05)
+    return False
 
 # 微信能直接当图片粘贴的格式
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
@@ -57,26 +79,32 @@ def _image_to_dib(path: str) -> Optional[bytes]:
         return None
 
 
-def set_image(path: str) -> bool:
+def set_image(path: str, lock: Any = None, retries: int = 3) -> bool:
     """把图片文件放进剪贴板（CF_DIB）。成功返回 True。"""
     if win32clipboard is None:
         return False
+    # 图像解码与 BMP/DIB 转换在锁外完成，缩短持锁时间
     data = _image_to_dib(path)
     if not data:
         return False
     try:
-        win32clipboard.OpenClipboard()
-        try:
-            win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardData(win32con.CF_DIB, data)
-        finally:
-            win32clipboard.CloseClipboard()
+        with _resolve_lock(lock):
+            if not _open_clipboard(retries=retries):
+                return False
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32con.CF_DIB, data)
+            finally:
+                try:
+                    win32clipboard.CloseClipboard()
+                except Exception:
+                    pass
         return True
     except Exception:
         return False
 
 
-def set_files(paths) -> bool:
+def set_files(paths, lock: Any = None, retries: int = 3) -> bool:
     """把一批文件放进剪贴板（CF_HDROP），相当于资源管理器里复制这些文件。
 
     微信收到 CF_HDROP 粘贴后，会当成「发送文件」处理。
@@ -101,26 +129,36 @@ def set_files(paths) -> bool:
         body += b"\x00\x00"          # 列表结尾再补一个空字符
         blob = header + body
 
-        win32clipboard.OpenClipboard()
-        try:
-            win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardData(win32con.CF_HDROP, blob)
-        finally:
-            win32clipboard.CloseClipboard()
+        with _resolve_lock(lock):
+            if not _open_clipboard(retries=retries):
+                return False
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32con.CF_HDROP, blob)
+            finally:
+                try:
+                    win32clipboard.CloseClipboard()
+                except Exception:
+                    pass
         return True
     except Exception:
         return False
 
 
-def clear() -> None:
+def clear(lock: Any = None, retries: int = 3) -> None:
     """清空剪贴板（发送完把图片清掉，避免下次误粘贴旧内容）。"""
     if win32clipboard is None:
         return
     try:
-        win32clipboard.OpenClipboard()
-        try:
-            win32clipboard.EmptyClipboard()
-        finally:
-            win32clipboard.CloseClipboard()
+        with _resolve_lock(lock):
+            if not _open_clipboard(retries=retries):
+                return
+            try:
+                win32clipboard.EmptyClipboard()
+            finally:
+                try:
+                    win32clipboard.CloseClipboard()
+                except Exception:
+                    pass
     except Exception:
         pass

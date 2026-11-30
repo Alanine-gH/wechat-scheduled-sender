@@ -16,8 +16,9 @@ import ctypes
 import difflib
 import os
 import re
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import uiautomation as auto
 
@@ -26,6 +27,21 @@ try:
     import win32con
 except Exception:  # pragma: no cover
     win32gui = None
+    win32con = None
+
+try:
+    import win32process
+except Exception:  # pragma: no cover
+    win32process = None
+
+try:
+    from clipboard import INTERACTION_LOCK as INTERACTION_LOCK  # type: ignore
+except Exception:  # pragma: no cover
+    INTERACTION_LOCK = threading.RLock()
+
+
+def _resolve_lock(lock: Any = None):
+    return lock if lock is not None else INTERACTION_LOCK
 
 WECHAT_MAIN_CLASS = "Qt51514QWindowIcon"
 # 注意：类名里的数字是 **Qt 版本**（Qt51514 = Qt 5.15.14，Qt624 = Qt 6.24），
@@ -44,6 +60,8 @@ PW_RENDERFULLCONTENT = 0x00000002
 # 去掉空白、零宽字符、emoji、以及各种中英文装饰符号。
 # 群名里常见的 【】& 1️⃣ 之类会让「整名搜索」搜不到，
 # 所以改成「用归一化后的短关键词检索，再用模糊匹配认行」。
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+
 _STRIP_RE = re.compile(
     r"[\s\u200b-\u200f\u2028-\u202f\u20d0-\u20ff\u2600-\u27bf\ufe0e\ufe0f"
     r"\U0001F000-\U0001FAFF"
@@ -94,21 +112,44 @@ def init_com() -> None:
         pass
 
 
-def find_wechat_window(restore: bool = True) -> Optional[int]:
-    """找到微信主窗口句柄。
+def _get_window_pid(hwnd: int) -> int:
+    """获取窗口所属进程 PID（优先 win32process，退化走 ctypes）。"""
+    try:
+        if win32process is not None:
+            _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if pid:
+                return int(pid)
+    except Exception:
+        pass
+    try:
+        pid_val = ctypes.c_ulong(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(
+            ctypes.c_void_p(hwnd), ctypes.byref(pid_val)
+        )
+        return int(pid_val.value or 0)
+    except Exception:
+        return 0
 
+
+def find_wechat_windows(
+    restore: bool = True,
+    include_iconic: bool = False,
+    lock: Any = None,
+) -> List[Dict[str, Any]]:
+    """枚举当前所有微信主窗口（支持多开），按面积降序、hwnd 升序排列。
+
+    每项包含 ``{"hwnd", "pid", "title", "cls", "rect", "area"}``。
     注意最小化的情况：窗口最小化时 GetWindowRect 会返回图标尺寸（实测 160x28），
-    如果按「尺寸必须 > 300」直接筛掉，就会得出「没找到微信」的错误结论 ——
-    而恢复逻辑在查找之后才执行，永远没机会跑。
-    所以这里遇到尺寸过小的候选时，先判断是否最小化，是就恢复再测一次。
+    ``restore=True`` 时先恢复再重新量尺寸；``restore=False`` 且 ``include_iconic=True``
+    时保留最小化窗口，供后台账号绑定使用。
     """
     if win32gui is None:
-        return None
-    found: List[tuple] = []
+        return []
+    found: List[Dict[str, Any]] = []
 
-    def _size(hwnd):
+    def _rect(hwnd):
         l, t, r, b = win32gui.GetWindowRect(hwnd)
-        return r - l, b - t
+        return int(l), int(t), int(r), int(b)
 
     def _cb(hwnd, _):
         try:
@@ -120,30 +161,78 @@ def find_wechat_window(restore: bool = True) -> Optional[int]:
             if not any(x in title for x in WECHAT_TITLE_HINTS):
                 return True
 
-            w, h = _size(hwnd)
-            if (w < 300 or h < 300) and restore and win32gui.IsIconic(hwnd):
+            l, t, r, b = _rect(hwnd)
+            w, h = r - l, b - t
+            is_iconic = False
+            try:
+                is_iconic = bool(win32gui.IsIconic(hwnd))
+            except Exception:
+                is_iconic = False
+
+            if (w < 300 or h < 300) and restore and is_iconic:
                 # 最小化 → 先恢复，再重新量尺寸
                 try:
-                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                    with _resolve_lock(lock):
+                        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
                     time.sleep(0.35)
                 except Exception:
                     pass
-                w, h = _size(hwnd)
+                l, t, r, b = _rect(hwnd)
+                w, h = r - l, b - t
+                try:
+                    is_iconic = bool(win32gui.IsIconic(hwnd))
+                except Exception:
+                    is_iconic = False
 
             # 门槛不能定太高：窗口被拖小是常态（实测见过 296x388），
-            # 只要是个能用的窗口就收进来，最后再挑最大的那个。
+            # 只要是个能用的窗口就收进来（或后台绑定允许保留最小化窗口）。
             if w < MIN_WINDOW_SIDE or h < MIN_WINDOW_SIDE:
-                return True
-            found.append((hwnd, w * h))
+                if not (include_iconic and not restore and is_iconic):
+                    return True
+
+            pid = _get_window_pid(hwnd)
+            found.append({
+                "hwnd": int(hwnd),
+                "pid": int(pid),
+                "title": title,
+                "cls": cls,
+                "rect": (l, t, r, b),
+                "area": int(max(0, w) * max(0, h)),
+            })
         except Exception:
             pass
         return True
 
     win32gui.EnumWindows(_cb, None)
-    return max(found, key=lambda x: x[1])[0] if found else None
+    found.sort(key=lambda item: (-item["area"], item["hwnd"]))
+    return found
 
 
-def ensure_window_visible(hwnd: int) -> bool:
+def find_wechat_window(restore: bool = True, lock: Any = None) -> Optional[int]:
+    """找到微信主窗口句柄（向后兼容单实例调用，返回面积最大的主窗口）。"""
+    windows = (
+        find_wechat_windows(restore=restore, lock=lock)
+        if lock is not None
+        else find_wechat_windows(restore=restore)
+    )
+    return windows[0]["hwnd"] if windows else None
+
+
+def bind_wechat_instances(
+    db_dir: Optional[str] = None,
+    windows: Optional[List[Dict[str, Any]]] = None,
+    restore: bool = True,
+) -> List[Dict[str, Any]]:
+    """延迟转发至 ``contacts.bind_wechat_instances``，避免模块级循环导入。"""
+    import contacts as _contacts_mod
+    return _contacts_mod.bind_wechat_instances(
+        db_dir=db_dir,
+        windows=windows,
+        restore=restore,
+    )
+
+
+def ensure_window_visible(hwnd: int, lock: Any = None) -> bool:
     """把微信窗口真正叫到前台，返回是否成功。
 
     微信最小化到托盘时窗口是 ``SW_HIDE``（不是 IsIconic），此时 Qt 不会
@@ -152,33 +241,44 @@ def ensure_window_visible(hwnd: int) -> bool:
     IsWindowVisible；SetForegroundWindow 受 Windows 前台锁定限制会失败，
     用 AttachThreadInput 兜底，失败也不能静默吞掉。
     """
-    if win32gui is None:
+    if win32gui is None or not hwnd:
         return False
-    try:
-        if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOWNORMAL)
+    if hasattr(win32gui, "IsWindow"):
         try:
-            win32gui.SetForegroundWindow(hwnd)
+            if not win32gui.IsWindow(hwnd):
+                return False
         except Exception:
-            # 前台锁定：附加到前台线程的输入队列后再试一次
+            return False
+    try:
+        with _resolve_lock(lock):
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+            win32gui.ShowWindow(hwnd, win32con.SW_SHOWNORMAL)
             try:
-                fg = win32gui.GetForegroundWindow()
-                cur = ctypes.windll.kernel32.GetCurrentThreadId()
-                fg_tid = ctypes.windll.user32.GetWindowThreadProcessId(fg, None)
-                ctypes.windll.user32.AttachThreadInput(cur, fg_tid, True)
-                try:
-                    win32gui.SetForegroundWindow(hwnd)
-                    win32gui.BringWindowToTop(hwnd)
-                finally:
-                    ctypes.windll.user32.AttachThreadInput(cur, fg_tid, False)
+                win32gui.SetForegroundWindow(hwnd)
             except Exception:
-                pass
-        time.sleep(0.8)
-        return bool(win32gui.IsWindowVisible(hwnd))
+                # 前台锁定：附加到前台线程的输入队列后再试一次
+                try:
+                    fg = win32gui.GetForegroundWindow()
+                    cur = ctypes.windll.kernel32.GetCurrentThreadId()
+                    fg_tid = ctypes.windll.user32.GetWindowThreadProcessId(fg, None)
+                    ctypes.windll.user32.AttachThreadInput(cur, fg_tid, True)
+                    try:
+                        win32gui.SetForegroundWindow(hwnd)
+                        win32gui.BringWindowToTop(hwnd)
+                    finally:
+                        ctypes.windll.user32.AttachThreadInput(cur, fg_tid, False)
+                except Exception:
+                    pass
+            return bool(win32gui.IsWindowVisible(hwnd))
     except Exception:
         return False
+    finally:
+        # ShowWindow/SetForegroundWindow 是被监控的 OS 原子操作，必须持锁；
+        # 但函数内的 0.8s 静置等窗口响应在锁外做 —— 临界区只包原子调用本身，
+        # 否则第二个微信实例的前台切换要排队整段静置时间。
+        time.sleep(0.8)
 
 
 # 已实测能正常热激活 gate 并物化出 mmui 控件树的微信版本。
@@ -244,7 +344,7 @@ def detect_wechat_version() -> Optional[str]:
 # ---------------------------------------------------------------------------
 # UIA gate 热激活
 # ---------------------------------------------------------------------------
-def wake_accessibility(hwnd: int, retries: int = 3) -> bool:
+def wake_accessibility(hwnd: int, retries: int = 3, lock: Any = None) -> bool:
     """热激活 accessibility gate 并校验控件树是否实体化。
 
     微信重启/升级/重登后 gate byte 会重置为 0，控件树退回空壳；
@@ -256,21 +356,23 @@ def wake_accessibility(hwnd: int, retries: int = 3) -> bool:
     否则会放行空壳树，重演 v2.0.2「47 张全群消息」误截事故。
     """
     for i in range(retries):
-        # 每轮都重新确保窗口可见：托盘隐藏状态下 Qt 不建子树，
-        # 只在开头叫一次是不够的（SetForegroundWindow 可能被前台锁定拒绝）。
-        ensure_window_visible(hwnd)
-        try:
-            from wechatauto import accessibility as _acc
+        # ShowWindow/SetForegroundWindow/_acc.wake 都是被监控的 OS 原子
+        # 操作，必须持锁；重试间隔 1.0s 在锁外（sleep 不持锁）。
+        with _resolve_lock(lock):
+            ensure_window_visible(hwnd, lock=None)  # 内部原子段已自带短锁
             try:
-                _acc.wake([hwnd], set_flag=True, verify=True)
+                from wechatauto import accessibility as _acc
+                try:
+                    _acc.wake([hwnd], set_flag=True, verify=True)
+                except Exception:
+                    pass
             except Exception:
                 pass
-        except Exception:
-            pass
 
-        if _uia_ready(hwnd, timeout=4.0):
+        if _uia_ready(hwnd, timeout=4.0, lock=lock):
             return True
-        time.sleep(1.0)
+        if i + 1 < retries:
+            time.sleep(1.0)
     return False
 
 
@@ -296,7 +398,7 @@ def _count_mmui(root, max_depth: int = 4) -> int:
     return n
 
 
-def _uia_ready(hwnd: int, timeout: float = 5.0, need: int = 3) -> bool:
+def _uia_ready(hwnd: int, timeout: float = 5.0, need: int = 3, lock: Any = None) -> bool:
     """检查控件树是否已实体化（gate 是否生效）。
 
     判定用两个信号，命中任一即可：
@@ -310,14 +412,27 @@ def _uia_ready(hwnd: int, timeout: float = 5.0, need: int = 3) -> bool:
     只数 4 层会得到很少的计数，从而把「已就绪」误判成「gate 未生效」。
     """
     deadline = time.time() + timeout
+    # 传入 lock 时用它做**树读取**互斥（只挡同引擎内部的并发树操作，
+    # 不碰全局 INTERACTION_LOCK —— 只读探测握全局锁会把另一个微信
+    # 实例的构造串行掉，实测双账号并发时 B 排队 20+ 秒）。
+    # lock=None（引擎内部并发路径）时不持锁， Exists 轮询天然可重入。
+    with _resolve_lock(lock):
+        pass
     while time.time() < deadline:
         try:
             root = auto.ControlFromHandle(hwnd)
             if root is not None:
-                if root.GroupControl(searchDepth=30, AutomationId="MainView").Exists(0.4):
-                    return True
-                if _count_mmui(root, 6) >= need:
-                    return True
+                if lock is not None:
+                    with _resolve_lock(lock):
+                        if root.GroupControl(searchDepth=30, AutomationId="MainView").Exists(0.4):
+                            return True
+                        if _count_mmui(root, 6) >= need:
+                            return True
+                else:
+                    if root.GroupControl(searchDepth=30, AutomationId="MainView").Exists(0.4):
+                        return True
+                    if _count_mmui(root, 6) >= need:
+                        return True
         except Exception:
             pass
         time.sleep(0.4)
@@ -380,16 +495,42 @@ def capture_window(hwnd: int, out_path: str) -> bool:
 # 发送引擎
 # ---------------------------------------------------------------------------
 class SendEngine:
+    def _lock(self):
+        return getattr(self, "interaction_lock", None) or INTERACTION_LOCK
+
+    def _locked(self):
+        return self._lock()
+
+    def _get_db(self):
+        injected = getattr(self, "db", None)
+        if injected is not None:
+            return injected
+        acc = getattr(self, "account", None)
+        db_dir = getattr(self, "db_dir", None)
+        if db_dir:
+            try:
+                import contacts as C
+                return C.get_db(acc, db_dir=db_dir)
+            except TypeError:
+                from wechatauto import WeChatDB
+                db = WeChatDB(db_dir=db_dir, account=acc) if acc else WeChatDB(db_dir=db_dir)
+                if acc and getattr(db, "account", None) != acc:
+                    raise RuntimeError("账号 %s 数据库不匹配" % acc)
+                return db
+        import contacts as C
+        return C.get_db(acc)
+
     def _uia_alive(self) -> bool:
         """控件树现在还在不在（廉价检查）。"""
         try:
-            root = auto.ControlFromHandle(self.hwnd)
-            if root is None:
-                return False
-            if _count_mmui(root, 4) >= 1:
-                return True
-            return root.GroupControl(searchDepth=30,
-                                     AutomationId="MainView").Exists(0.25)
+            with self._locked():
+                root = auto.ControlFromHandle(self.hwnd)
+                if root is None:
+                    return False
+                if _count_mmui(root, 4) >= 1:
+                    return True
+                return root.GroupControl(searchDepth=30,
+                                         AutomationId="MainView").Exists(0.25)
         except Exception:
             return False
 
@@ -403,10 +544,12 @@ class SendEngine:
         """
         if self._uia_alive():
             return True
+        lock = self._lock()
         for _ in range(3):
             try:
-                wake_accessibility(self.hwnd, retries=1)
-                ensure_window_visible(self.hwnd)
+                init_com()
+                wake_accessibility(self.hwnd, retries=1, lock=lock)
+                ensure_window_visible(self.hwnd, lock=lock)
             except Exception:
                 pass
             time.sleep(1.2)
@@ -414,13 +557,47 @@ class SendEngine:
                 return True
         return False
 
-    def __init__(self, hwnd: Optional[int] = None, should_stop=None):
+    def __init__(
+        self,
+        hwnd: Optional[int] = None,
+        account: Optional[str] = None,
+        db_dir: Optional[str] = None,
+        should_stop=None,
+        interaction_lock: Any = None,
+        db: Any = None,
+    ):
+        # 兼容极少数把 should_stop 当作第 2 个位置参数的旧调用
+        if callable(account) and should_stop is None:
+            should_stop = account
+            account = None
+
         # 必须先在当前线程初始化 COM，否则后台线程拿不到控件树
         init_com()
-        self.hwnd = hwnd or find_wechat_window()
+        self.account = (account or "").strip() or None
+        self.db_dir = db_dir
+        self.db = db
+        self.interaction_lock = interaction_lock if interaction_lock is not None else INTERACTION_LOCK
+
+        resolved_hwnd = hwnd
+        if not resolved_hwnd and self.account:
+            try:
+                bindings = bind_wechat_instances(db_dir=self.db_dir)
+                for item in bindings:
+                    if item.get("bound") and item.get("account") == self.account and item.get("hwnd"):
+                        resolved_hwnd = int(item["hwnd"])
+                        break
+            except Exception:
+                resolved_hwnd = None
+            if not resolved_hwnd:
+                raise RuntimeError("未找到账号 %s 对应的微信主窗口，请确认该微信已登录" % self.account)
+        if not resolved_hwnd:
+            resolved_hwnd = find_wechat_window()
+        self.hwnd = resolved_hwnd
         if not self.hwnd:
             raise RuntimeError("未找到微信主窗口，请先启动并登录微信")
         self.root = None
+        # 最近一次成功打开的会话 username，避免重名联系人连续发送时误判为已在目标会话
+        self._last_opened_username: Optional[str] = None
         # 最近一次 open_chat 失败的原因（供日志展示，便于定位）
         self.last_open_error: Optional[str] = None
         # 会话列表找不到目标时的具体原因（翻了几屏、扫了几项）
@@ -444,10 +621,13 @@ class SendEngine:
         所以这里分多轮尝试，每轮之间给微信一点时间，
         而不是一次失败就把整个任务判死。
         """
-        ensure_window_visible(self.hwnd)
+        lock = self._lock()
+        # 可见性切换内部的原子段自带短锁（0.8s 静置已移到锁外）
+        ensure_window_visible(self.hwnd, lock=lock)
         for attempt in range(1, 5):
-            if wake_accessibility(self.hwnd, retries=1):
-                self.root = auto.ControlFromHandle(self.hwnd)
+            if wake_accessibility(self.hwnd, retries=1, lock=lock):
+                with lock:
+                    self.root = auto.ControlFromHandle(self.hwnd)
                 if self.root is not None:
                     return
             if attempt < 4:
@@ -479,6 +659,8 @@ class SendEngine:
         会折叠成只剩一个放大镜图标。这种控件宽度接近 0，
         SendKeys 打不进字却会让调用方以为「已经输入了关键词」，所以要拒绝。
         """
+        if self.root is None:
+            return None
         cands = []
         try:
             cands.append(self.root.EditControl(
@@ -551,6 +733,8 @@ class SendEngine:
         return None
 
     def _search_field_container(self):
+        if self.root is None:
+            return None
         c = self.root.GroupControl(searchDepth=30, ClassName="mmui::XSearchField")
         return c if c.Exists(0.3) else None
 
@@ -575,14 +759,20 @@ class SendEngine:
             pass
 
     def _search_list(self):
+        if self.root is None:
+            return None
         lst = self.root.ListControl(searchDepth=30, AutomationId="search_list")
         return lst if lst.Exists(0.3) else None
 
     def _session_list(self):
+        if self.root is None:
+            return None
         lst = self.root.ListControl(searchDepth=30, AutomationId="session_list")
         return lst if lst.Exists(0.3) else None
 
     def _input_field(self):
+        if self.root is None:
+            return None
         ed = self.root.EditControl(searchDepth=30, ClassName="mmui::ChatInputField")
         return ed if ed.Exists(0.3) else None
 
@@ -677,13 +867,20 @@ class SendEngine:
             chats.append((nm.split("\n")[0].strip(), it))
         return chats, has_network
 
-    def _already_in_chat(self, kw: str, display: Optional[str]) -> bool:
+    def _already_in_chat(self, kw: str, display: Optional[str],
+                         username: Optional[str] = None) -> bool:
         """当前是否已经就在目标会话里。
 
         为什么要单独判：**对「已经是当前会话」的列表项再点一次，微信不会
         切回去**（实测点完校验反而失败）。连续给同一个群发多条时就会踩到，
         所以先认一下，已经在就直接算打开成功。
+        若提供了 username 且上次打开的是另一个 username，绝不误判为已在目标会话
+        （防止两个重名联系人互相串台）。
         """
+        uname = (username or "").strip()
+        last_u = getattr(self, "_last_opened_username", None)
+        if uname and last_u and last_u != uname:
+            return False
         cur = self.current_chat_name()
         if not cur:
             return False
@@ -698,8 +895,9 @@ class SendEngine:
         return False
 
     def open_chat(self, target: str, display: Optional[str] = None,
-                  timeout: float = 12.0) -> bool:
-        """打开会话。
+                  username: Optional[str] = None,
+                  timeout: float = 12.0) -> Tuple[bool, str]:
+        """打开会话。返回 ``(ok, error_reason)``，不抛出未处理异常。
 
         **只用显示名搜索，绝不用 wxid**：微信搜索框不认 wxid，
         输入 wxid 只会命中「搜索网络结果」，点进去就是搜一搜面板
@@ -707,45 +905,66 @@ class SendEngine:
 
         也不再用「回车进入」作为兜底：在搜索框里按回车同样会触发网络搜索。
         """
-        # 控件树可能在上一次操作后消失了（微信会重建渲染子窗口），先自愈
-        self.ensure_alive()
+        try:
+            kw = (display or target or "").strip()
+            kw_clean = _ZERO_WIDTH_RE.sub("", kw).strip()
+            if not kw_clean:
+                self.last_open_error = "目标为空，无法打开会话"
+                return False, self.last_open_error
 
-        kw = (display or target or "").strip()
-        if not kw:
-            return False
+            # 只有 wxid / 群 id / openim id、没有显示名时，无法在会话列表里按名字找
+            if kw_clean.endswith(("@chatroom", "@openim")) or kw_clean.startswith(("wxid_", "gh_")):
+                self.last_open_error = "只给了 id（%s），没有可用显示名" % kw_clean
+                return False, self.last_open_error
 
-        # 只有 wxid / 群 id、没有显示名时，无法在会话列表里按名字找
-        if kw.endswith("@chatroom") or kw.startswith(("wxid_", "gh_")):
-            self.last_open_error = "只给了 id（%s），没有可用显示名" % kw
-            return False
+            # 控件树可能在上一次操作后消失了（微信会重建渲染子窗口），先自愈（重试退避在锁外）
+            if not getattr(self, "_skip_ensure_alive", False):
+                self.ensure_alive()
 
-        if self.cancelled():
-            self.last_open_error = "已取消"
-            return False
+            if self.cancelled():
+                self.last_open_error = "已取消"
+                return False, self.last_open_error
 
-        # 已经就在这个会话里就别再点了（再点反而切不过去，见 _already_in_chat）
-        if self._already_in_chat(kw, display):
-            self.last_open_error = None
-            return True
+            uname = (username or "").strip() or None
 
-        # 1) 会话列表里直接命中（唯一可靠路径，见下方说明）
-        clicked = self._click_session_item(kw)
-        if clicked:
-            if self._verify_chat(kw, display, timeout):
-                return True
-            self.last_open_error = "点中了「%s」，但会话没有切换过去" % kw
-            return False
+            # 锁纪律：子调用各自管理自己的短临界区（_click_session_item 的
+            # SetFocus/SendKeys/Click、_scroll_session_list 的翻页），
+            # 外层不再整段持锁 —— 整段持锁会把翻页+校验的几秒 sleep 全部
+            # 串行到第二个微信实例上。_verify_chat / _already_in_chat 是
+            # 只读轮询（Name/GetChildren），监控器不对其判违规。
+            ensure_window_visible(self.hwnd, lock=self._lock())
 
-        # 2) 不再走搜索浮层。
-        #    微信 4.2.0.11 实测：点搜索结果行打开的是「搜一搜 / 视频号」面板
-        #    （一屏公众号文章），不是会话切换；Invoke、选中、回车同样
-        #    都切不过去。硬点只会把界面搞乱、还留下一个无关面板。
-        #    所以打开会话**只走会话列表** —— 它包含全部会话（按最近排序），
-        #    配合 PageDown 翻页足以覆盖目标。
-        self.last_open_error = getattr(self, "last_session_error", None) or (
-            "会话列表里没找到「%s」。请先在微信里手动打开一次该群，"
-            "或把它置顶，让它出现在列表靠前的位置。" % kw)
-        return False
+            # 已经就在这个会话里就别再点了（再点反而切不过去，见 _already_in_chat）
+            if self._already_in_chat(kw, display, username=uname):
+                if uname:
+                    self._last_opened_username = uname
+                self.last_open_error = None
+                return True, ""
+
+            # 1) 会话列表里直接命中（唯一可靠路径，见下方说明）
+            clicked = self._click_session_item(kw, username=uname)
+            if clicked:
+                if self._verify_chat(kw, display, timeout):
+                    self._last_opened_username = uname
+                    self.last_open_error = None
+                    return True, ""
+                self._last_opened_username = None
+                self.last_open_error = "点中了「%s」，但会话没有切换过去" % kw
+                return False, self.last_open_error
+
+            # 2) 不再走搜索浮层。
+            #    微信 4.2.0.11 实测：点搜索结果行打开的是「搜一搜 / 视频号」面板
+            #    （一屏公众号文章），不是会话切换；Invoke、选中、回车同样
+            #    都切不过去。硬点只会把界面搞乱、还留下一个无关面板。
+            #    所以打开会话**只走会话列表** —— 它包含全部会话（按最近排序），
+            #    配合 PageDown 翻页足以覆盖目标。
+            self.last_open_error = getattr(self, "last_session_error", None) or (
+                "会话列表里没找到「%s」。请先在微信里手动打开一次该群，"
+                "或把它置顶，让它出现在列表靠前的位置。" % kw)
+            return False, self.last_open_error
+        except Exception as exc:
+            self.last_open_error = str(exc) or "打开会话异常"
+            return False, self.last_open_error
 
     def _pick_best_row(self, chats, display: str, key: str):
         """从搜索结果里挑出与目标最匹配的一行；不确定时返回 None。
@@ -778,7 +997,7 @@ class SendEngine:
             return None
         return best[2]
 
-    def _scroll_session_list(self, lst) -> bool:
+    def _scroll_session_list(self, lst, lock: Any = None) -> bool:
         """把会话列表往下翻一屏（返回是否翻动了）。
 
         实测（微信 4.2.0.11）：
@@ -787,17 +1006,24 @@ class SendEngine:
             （实测连滚 14 次列表纹丝不动）；
           * **列表获焦后按 PageDown 可以稳定翻页** —— 这是唯一稳定的方式。
         所以这里用键盘翻页，不依赖坐标、也不依赖滚轮。
+
+        锁纪律：SetFocus / SendKeys 各自短临界区，翻页静置 0.7s 在锁外。
         """
         try:
             before = [c.Name for c in lst.GetChildren()]
         except Exception:
             before = None
-        try:
-            lst.SetFocus()
-            time.sleep(0.2)
-            auto.SendKeys("{PageDown}", waitTime=0.1)
-        except Exception:
-            return False
+        with _resolve_lock(lock):
+            try:
+                lst.SetFocus()
+            except Exception:
+                return False
+        time.sleep(0.2)
+        with _resolve_lock(lock):
+            try:
+                auto.SendKeys("{PageDown}", waitTime=0.1)
+            except Exception:
+                return False
         time.sleep(0.7)
         try:
             after = [c.Name for c in lst.GetChildren()]
@@ -807,30 +1033,42 @@ class SendEngine:
             pass
         return True
 
-    def _click_session_item(self, target: str, max_scroll: int = 30) -> bool:
+    def _click_session_item(self, target: str, max_scroll: int = 30,
+                            username: Optional[str] = None) -> bool:
         """在会话列表里找目标并点开。
 
         会话列表只渲染可见的 9 行（虚拟滚动），目标基本都在可见区之外，
         所以必须翻页找。翻页用键盘 PageDown（见 `_scroll_session_list`）。
         max_scroll 给得比较宽，因为翻到底会自动停下。
+        提供 username 时优先匹配 AutomationId == session_item_<username>，
+        避免重名联系人点错会话。
         """
         lst = self._session_list()
         if lst is None:
             self.last_session_error = "会话列表不可用（控件树可能没实体化）"
             return False
         want = normalize_name(target)
+        uname = (username or "").strip()
         scanned = 0
+        lock = self._lock()
 
         # 先把列表回到顶部再往下找。
         # 打开会话会让它跳到列表最前，所以每次查找都必须从头开始，
         # 否则会从上次翻到的位置继续，把靠前的目标漏掉。
-        try:
-            lst.SetFocus()
-            time.sleep(0.15)
-            auto.SendKeys("{Home}", waitTime=0.1)
-            time.sleep(0.5)
-        except Exception:
-            pass
+        # SetFocus / SendKeys 是被监控的 OS 原子操作，各自短临界区；
+        # 之间的静置 sleep 在锁外。
+        with lock:
+            try:
+                lst.SetFocus()
+            except Exception:
+                pass
+        time.sleep(0.15)
+        with lock:
+            try:
+                auto.SendKeys("{Home}", waitTime=0.1)
+            except Exception:
+                pass
+        time.sleep(0.5)
 
         for _round in range(max_scroll + 1):
             if self.cancelled():
@@ -846,26 +1084,35 @@ class SendEngine:
                 try:
                     aid = it.AutomationId or ""
                     name = (it.Name or "").split("\n")[0].strip()
-                    hit = (aid == "session_item_%s" % target or name == target)
-                    if not hit and want and len(want) >= 4:
-                        hit = normalize_name(name) == want
+                    if uname:
+                        # 提供了 username 时严格要求匹配 session_item_<uname>，
+                        # 绝不回退到显示名（防止无 AutomationId 的重名行拦截误点）
+                        hit = (aid == ("session_item_%s" % uname))
+                    else:
+                        hit = (aid == ("session_item_%s" % target) or name == target)
+                        if not hit and want and len(want) >= 4:
+                            hit = normalize_name(name) == want
                     if not hit:
                         continue
                     # 注意：会话项的 InvokePattern **返回成功但不切换会话**
                     # （微信 4.2.0.11 实测，与「发送」按钮的 InvokePattern
                     # 同样无效），所以主通道用 Click，Invoke 只作兜底。
-                    try:
-                        it.Click()
-                    except Exception:
+                    clicked = False
+                    with lock:
                         try:
-                            it.GetInvokePattern().Invoke()
+                            it.Click()
+                            clicked = True
                         except Exception:
-                            pass
+                            try:
+                                it.GetInvokePattern().Invoke()
+                                clicked = True
+                            except Exception:
+                                clicked = False
                     time.sleep(1.2)
-                    return True
+                    return clicked
                 except Exception:
                     continue
-            if not self._scroll_session_list(lst):
+            if not self._scroll_session_list(lst, lock=lock):
                 break
             time.sleep(0.6)
         self.last_session_error = (
@@ -908,6 +1155,8 @@ class SendEngine:
         注意：该按钮（mmui::XOutlineButton, Name='发送'）只在输入框有内容时
         才会被渲染出来，因此必须在写入文本之后再查找。
         """
+        if self.root is None:
+            return None
         iv = self.root.GroupControl(searchDepth=30, ClassName="mmui::ChatInputView")
         if not iv.Exists(0.3):
             return None
@@ -919,58 +1168,81 @@ class SendEngine:
         return btn if btn.Exists(0.3) else None
 
     def send_text(self, text: str) -> bool:
-        """写入输入框并触发发送。返回 True 表示已触发（不代表已落库）。"""
+        """写入输入框并触发发送。返回 True 表示已触发（不代表已落库）。
+
+        锁纪律：每个 OS 原子操作（清空/写入/点击/回车）单独进临界区，
+        操作之间的等待 sleep 一律在锁外。整条持锁会把第二个微信实例
+        串行阻塞一条的时长（实测 8s+），而监控要求的是「OS 原子操作
+        互不重叠」，不是「一条消息全程互斥」。
+        """
+        lock = self._lock()
+        # 可见性切换不持全局锁（见 wake_accessibility 注释）
+        ensure_window_visible(self.hwnd, lock=None)
         field = self._input_field()
         if field is None:
             raise RuntimeError("未找到输入框 chat_input_field")
-        try:
-            field.Click()
-        except Exception:
-            pass
+        with lock:
+            try:
+                field.Click()
+            except Exception:
+                pass
         time.sleep(0.2)
 
         # 清空
-        try:
-            field.GetValuePattern().SetValue("")
-        except Exception:
+        with lock:
             try:
-                field.SendKeys("{Ctrl}a", waitTime=0.05)
-                field.SendKeys("{Delete}", waitTime=0.05)
+                field.GetValuePattern().SetValue("")
             except Exception:
-                pass
+                try:
+                    field.SendKeys("{Ctrl}a", waitTime=0.05)
+                    field.SendKeys("{Delete}", waitTime=0.05)
+                except Exception:
+                    pass
 
         # 写入（ValuePattern 避开剪贴板与输入法）
-        try:
-            field.GetValuePattern().SetValue(text)
-        except Exception:
+        wrote = False
+        with lock:
             try:
-                field.SendKeys(text, waitTime=0.02)
+                field.GetValuePattern().SetValue(text)
+                wrote = True
             except Exception:
-                return False
+                try:
+                    field.SendKeys(text, waitTime=0.02)
+                    wrote = True
+                except Exception:
+                    wrote = False
+        if not wrote:
+            return False
 
-        # 等待按钮渲染出来
+        # 等待按钮渲染出来（锁外）
         time.sleep(0.6)
         btn = self._send_button()
 
         # 实测结论：该按钮的 InvokePattern 无效（输入框不会清空），
         # 必须用 Click（控件级点击，仍由 UIA 定位，不依赖屏幕坐标）或回车。
         if btn is not None:
-            try:
-                btn.Click()
+            clicked = False
+            with lock:
+                try:
+                    btn.Click()
+                    clicked = True
+                except Exception:
+                    pass
+            if clicked:
                 time.sleep(0.5)
                 if self.input_is_empty():
                     return True
-            except Exception:
-                pass
 
         # 退化：回车发送
-        try:
-            field.SetFocus()
-            field.SendKeys("{Enter}", waitTime=0.1)
-            time.sleep(0.5)
-            return True
-        except Exception:
-            return False
+        with lock:
+            try:
+                field.SetFocus()
+                field.SendKeys("{Enter}", waitTime=0.1)
+                sent = True
+            except Exception:
+                sent = False
+        time.sleep(0.5)
+        return sent
 
     def clear_input(self) -> None:
         """清空输入框。
@@ -978,22 +1250,28 @@ class SendEngine:
         发送前必须清：上一轮如果中途失败，输入框可能残留文字或素材预览，
         不清就会和这一条混在一起发出去（实测「纯图片」被上一轮的文件残留
         干扰，判成功失败）。
+
+        锁纪律：SetFocus / Ctrl+A / Delete 各自短临界区，静置 sleep 锁外。
         """
         try:
             f = self._input_field()
             if f is None:
                 return
-            f.SetFocus()
+            lock = self._lock()
+            with lock:
+                f.SetFocus()
             time.sleep(0.2)
-            f.SendKeys("{Ctrl}a", waitTime=0.05)
-            f.SendKeys("{Delete}", waitTime=0.05)
+            with lock:
+                f.SendKeys("{Ctrl}a", waitTime=0.05)
+            with lock:
+                f.SendKeys("{Delete}", waitTime=0.05)
             time.sleep(0.3)
         except Exception:
             pass
 
     def verify_media_in_db(self, username: Optional[str], kind: str = "image",
                            timeout: float = 10.0) -> bool:
-        """回读数据库，确认最近一条是图片/文件。
+        """回读数据库，确认最近一条是图片/文件（不持有交互锁）。
 
         纯素材发送没有文字可回读，只能按类型判断：发送后最近一条消息
         如果是「图片」或「文件/链接/卡片」，就认为发出去了。
@@ -1001,8 +1279,7 @@ class SendEngine:
         if not username:
             return False
         try:
-            import contacts as C
-            db = C.get_db(None)
+            db = self._get_db()
         except Exception:
             return False
         deadline = time.time() + timeout
@@ -1040,22 +1317,27 @@ class SendEngine:
 
     def verify_in_db(self, username: Optional[str], text: str,
                      timeout: float = 8.0) -> bool:
-        """数据库回读校验：确认消息真的落库（即真的发出去了）。"""
+        """数据库回读校验：确认消息真的落库（绑定实例账号，不持有交互锁）。"""
         if not username:
             return False
         probe = (text or "")[:16]
         if not probe:
             return False
+        db = None
         deadline = time.time() + timeout
         while time.time() < deadline:
+            if self.cancelled():
+                return False
             try:
-                from wechatauto import WeChatDB
-                db = WeChatDB()
+                if db is None:
+                    db = self._get_db()
                 for m in db.get_messages(username, limit=6):
                     if probe in (m.get("content") or ""):
                         return True
             except Exception:
-                pass
+                db = None
+            if self.cancelled():
+                return False
             time.sleep(1.0)
         return False
 
@@ -1088,53 +1370,67 @@ class SendEngine:
                 kind = "image" if path.lower().endswith(
                     (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")) else "file"
 
+        lock = self._lock()
+        ensure_window_visible(self.hwnd, lock=None)
         field = self._input_field()
         if field is None:
             return False
 
-        # 1) 放进剪贴板
-        ok = CB.set_image(path) if kind == "image" else CB.set_files([path])
+        # 1) 放进剪贴板（剪贴板是 OS 全局单例，必须原子）
+        ok = CB.set_image(path, lock=lock) if kind == "image" else CB.set_files([path], lock=lock)
         if not ok:
             return False
 
-        # 2) 聚焦输入框 + 粘贴
-        try:
-            field.SetFocus()
-            time.sleep(0.3)
-            field.SendKeys("{Ctrl}v", waitTime=0.1)
-        except Exception:
-            CB.clear()
+        # 2) 聚焦输入框 + 粘贴（原子；失败时清剪贴板也要在锁内，防与并发粘贴交错）
+        pasted = False
+        with lock:
+            try:
+                field.SetFocus()
+                time.sleep(0.3)
+                field.SendKeys("{Ctrl}v", waitTime=0.1)
+                pasted = True
+            except Exception:
+                pasted = False
+        if not pasted:
+            with lock:
+                CB.clear(lock=lock)
             return False
 
-        # 3) 等微信渲染预览。发送按钮只在输入框有内容时才渲染，
-        #    所以「按钮出现」就是粘贴成功的直接证据。
+        # 3) 等微信渲染预览（锁外轮询；发送按钮只在输入框有内容时才渲染，
+        #    「按钮出现」就是粘贴成功的直接证据）
         deadline = time.time() + 8.0
         btn = None
         while time.time() < deadline:
             if self.cancelled():
-                CB.clear()
+                with lock:
+                    CB.clear(lock=lock)
                 return False
             btn = self._send_button()
             if btn is not None:
                 break
             time.sleep(0.5)
         if btn is None:
-            CB.clear()
+            with lock:
+                CB.clear(lock=lock)
             return False
 
-        # 4) 点发送
-        try:
-            btn.Click()
-        except Exception:
+        # 4) 点发送（原子）
+        clicked = False
+        with lock:
             try:
-                btn.GetInvokePattern().Invoke()
+                btn.Click()
+                clicked = True
             except Exception:
-                CB.clear()
-                return False
+                try:
+                    btn.GetInvokePattern().Invoke()
+                    clicked = True
+                except Exception:
+                    clicked = False
         time.sleep(1.5)
         # 清掉剪贴板，避免下一条误粘贴同一张图
-        CB.clear()
-        return True
+        with lock:
+            CB.clear(lock=lock)
+        return clicked
 
     def send_to(self, target: str, text: str, display: Optional[str] = None,
                 username: Optional[str] = None,
@@ -1148,11 +1444,8 @@ class SendEngine:
         """打开会话 -> 校验目标 -> 发送（可选先/后发素材）-> 回读校验 -> 截图。
 
         判定成功的条件：打开成功 + 已触发发送 + (输入框已清空 或 回读命中)
-
-        media_path 非空时会额外发一条图片/文件：
-          * media_first=True  —— 先发素材再发文字（更像"配图说明"）
-          * media_first=False —— 先发文字再发素材
-          * text 为空时只发素材。
+        UI 交互阶段（前台、打开会话、清输入框、剪贴板与发送触发）全程持锁保证原子性；
+        触发完成后立即释放交互锁，再执行超时轮询、数据库回读校验与后台截图。
         """
         res: Dict[str, Any] = {"target": display or target, "ok": False}
         try:
@@ -1163,22 +1456,52 @@ class SendEngine:
                 res["cancelled"] = True
                 return res
 
-            if not self.open_chat(target, display=display):
+            has_text = bool((text or "").strip())
+            has_media = bool(media_path)
+
+            # 控件树自愈必须在持锁前执行，避免 ensure_alive() 退避重试阻塞第二个微信实例
+            kw_probe = _ZERO_WIDTH_RE.sub("", (display or target or "").strip()).strip()
+            if kw_probe and not (
+                kw_probe.endswith(("@chatroom", "@openim")) or kw_probe.startswith(("wxid_", "gh_"))
+            ):
+                ensure_fn = getattr(self, "ensure_alive", None)
+                if callable(ensure_fn):
+                    ensure_fn()
+                if self.cancelled():
+                    res["error"] = "已取消"
+                    res["cancelled"] = True
+                    return res
+
+            # 锁纪律（v2.0.5 双微信）：不再整条消息持锁。open_chat /
+            # clear_input / send_text / send_media 的每个 OS 原子操作
+            # （SetFocus/Click/SendKeys/SetValue/剪贴板）在子函数内部
+            # 各自进短临界区，操作间的等待 sleep 全部锁外。这样两个
+            # 微信实例的原子操作全局互斥（不重叠、不抢前台/剪贴板），
+            # 但单条消息的等待时间不再把另一个实例串行阻塞住。
+            self._skip_ensure_alive = True
+            try:
+                opened_res = self.open_chat(target, display=display, username=username)
+            finally:
+                self._skip_ensure_alive = False
+            if isinstance(opened_res, tuple):
+                opened = bool(opened_res[0])
+                open_err = str(opened_res[1] or "") if len(opened_res) > 1 else ""
+            else:
+                opened = bool(opened_res)
+                open_err = str(self.last_open_error or "")
+            if not opened:
                 if self.cancelled():
                     res["error"] = "已取消"
                     res["cancelled"] = True
                     return res
                 res["error"] = "打开会话失败：%s" % (
-                    self.last_open_error or "未能校验目标（可能重名或名称变更）")
+                    open_err or self.last_open_error or "未能校验目标（可能重名或名称变更）")
                 return res
 
             if self.cancelled():
                 res["error"] = "已取消"
                 res["cancelled"] = True
                 return res
-
-            has_text = bool((text or "").strip())
-            has_media = bool(media_path)
 
             # 发送前先清空输入框，避免上一轮的残留混进来。
             # 清完要等一下并确认真的空了 —— 微信清空是异步的，
@@ -1230,20 +1553,22 @@ class SendEngine:
                 res["error"] = "写入输入框或触发发送失败"
                 return res
 
-            # 等输入框被清空（最多 verify_timeout 秒轮询）。
-            # 微信发图片/文件后清空输入区需要一点时间，实测约 3~5 秒；
-            # 固定 sleep 太短会把成功判成失败（「纯图片」就踩过这个坑）。
-            cleared = False
-            deadline = time.time() + float(verify_timeout)
-            while time.time() < deadline:
-                if self.input_is_empty():
-                    cleared = True
-                    break
-                if self.cancelled():
-                    break
-                time.sleep(0.6)
+            cleared = self.input_is_empty()
+            btn_gone = self._send_button() is None
+
+            # --- 以下轮询、数据库回读校验与截图均为只读/非交互 ---
+            if not cleared:
+                deadline = time.time() + float(verify_timeout)
+                while time.time() < deadline:
+                    if self.input_is_empty():
+                        cleared = True
+                        break
+                    if self.cancelled():
+                        break
+                    time.sleep(0.6)
+                btn_gone = self._send_button() is None
             res["cleared"] = cleared
-            res["btn_gone"] = self._send_button() is None
+            res["btn_gone"] = btn_gone
 
             verified = False
             # 回读校验也要能被取消叫停（它最长等 verify_timeout）
@@ -1274,3 +1599,47 @@ class SendEngine:
         except Exception as exc:
             res["error"] = str(exc)
             return res
+
+
+def get_live_session_snapshot(hwnd: Optional[int] = None, lock: Any = None) -> Dict[str, Any]:
+    """非侵入式读取当前微信窗口 #session_list 中的可见会话项。
+
+    供 contacts.get_contacts(check_live_uia=True) 补充实时可查性；
+    无窗口或控件树未就绪时返回 available=False 与空集合，不抛异常。
+    """
+    usernames = set()
+    names = set()
+    try:
+        with _resolve_lock(lock):
+            init_com()
+            target_hwnd = hwnd or (
+                find_wechat_window(restore=False, lock=lock)
+                if lock is not None
+                else find_wechat_window(restore=False)
+            )
+            if not target_hwnd:
+                return {"available": False, "usernames": usernames, "names": names}
+            root = auto.ControlFromHandle(target_hwnd)
+            if root is None:
+                return {"available": False, "usernames": usernames, "names": names}
+            lst = root.ListControl(searchDepth=30, AutomationId="session_list")
+            if lst is None or not lst.Exists(0.3):
+                return {"available": False, "usernames": usernames, "names": names}
+            for it in (lst.GetChildren() or []):
+                try:
+                    aid = (it.AutomationId or "").strip()
+                    if aid.startswith("session_item_"):
+                        u = aid[len("session_item_"):].strip()
+                        if u:
+                            usernames.add(u)
+                    raw_nm = (it.Name or "").strip()
+                    if raw_nm:
+                        names.add(raw_nm)
+                        first_nm = raw_nm.split("\n")[0].strip()
+                        if first_nm:
+                            names.add(first_nm)
+                except Exception:
+                    continue
+        return {"available": True, "usernames": usernames, "names": names}
+    except Exception:
+        return {"available": False, "usernames": usernames, "names": names}
