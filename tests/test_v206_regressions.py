@@ -977,6 +977,42 @@ class TestServerDualWeChatAndAutoRunRegressions(unittest.TestCase):
             settings_mod.save(self.data_dir, {"wechat_db_dir": ""})
             contacts_mod.wxdir.clear_cache()
 
+    def test_dev_diagnostics_redacts_all_user_info_and_secrets(self):
+        import devdiag as devdiag_mod
+
+        raw = (
+            "Error for wxid_secret_999 (我A) in grp_vip_88@chatroom gh_pub_123 "
+            "at C:\\Users\\AlicePersonal\\WeChat\\data token=tok_abc123 "
+            "key=0123456789abcdef0123456789abcdef ?account=wxid_secret_999&manual=C:\\Users\\AlicePersonal"
+        )
+        red = devdiag_mod.redact_text(
+            raw,
+            extra_secrets=["我A", "wxid_srv_a_1111"],
+            data_dir=self.data_dir,
+            root_dir=self.root,
+            token="tok_abc123",
+        )
+        for forbidden in ("wxid_secret_999", "我A", "grp_vip_88@chatroom", "gh_pub_123", "AlicePersonal", "tok_abc123", "0123456789abcdef0123456789abcdef"):
+            self.assertNotIn(forbidden, red, f"Leaked PII/secret: {forbidden} in {red}")
+
+        server_mod.DEV_DIAG.clear()
+        server_mod.RT.slot(self.acc_a)["last_error"] = "Send failed for wxid_srv_a_1111"
+        server_mod.RT.log("ERROR", "发送失败：我A -> wxid_fa1 / grp_vip_1@chatroom", account=self.acc_a)
+        # 触发一次 400 请求记录流水
+        c_bad, _ = self._req("POST", "/api/start", {"account": self.acc_a})
+        self.assertEqual(c_bad, 400)
+
+        c, snap = self._req("GET", "/api/dev/diagnostics")
+        self.assertEqual(c, 200, snap)
+        self.assertTrue(snap.get("redacted"))
+        serialized = json.dumps(snap, ensure_ascii=False)
+        for forbidden in (self.acc_a, "我A", "wxid_fa1", "grp_vip_1@chatroom"):
+            self.assertNotIn(forbidden, serialized, f"Leaked user info {forbidden} in /api/dev/diagnostics!")
+        self.assertEqual(snap["runtime"]["slots"][0]["slot"], "slot#1")
+        c_clr, r_clr = self._req("POST", "/api/dev/clear", {})
+        self.assertEqual(c_clr, 200, r_clr)
+        self.assertTrue(r_clr.get("ok"))
+
 
 if __name__ == "__main__":
     unittest.main()

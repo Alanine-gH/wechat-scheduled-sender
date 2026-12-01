@@ -9,14 +9,49 @@
 <link rel="stylesheet" href="common.css">
 <style>
   /* 主界面专用样式（设置页用不到，所以留在这里） */
-  .wrap{max-width:1180px;margin:0 auto;padding:28px 22px 80px}
+  .wrap{max-width:1180px;margin:0 auto;padding:18px 18px 48px}
 
-  header{margin-bottom:22px}
-  h1{font-size:23px;margin:0 0 6px;letter-spacing:-.3px}
-  .sub{color:var(--ink2);font-size:13px;margin:0}
+  header{margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  h1{font-size:21px;margin:0 0 3px;letter-spacing:-.3px}
+  .sub{color:var(--ink2);font-size:12.5px;margin:0}
+  .dev-switch{display:inline-flex;align-items:center;gap:7px;padding:6px 11px;border:1px solid var(--line);
+    border-radius:99px;background:#fff;font-size:12px;color:var(--ink2);cursor:pointer;margin:0;
+    transition:border-color .2s,color .2s,background .2s}
+  .dev-switch:hover{border-color:#b9cdf3;color:var(--ink)}
+  .dev-switch input{width:14px;height:14px;accent-color:var(--blue);cursor:pointer;margin:0}
+  .dev-switch.on{border-color:#93c5fd;background:var(--blue-soft);color:#1d4ed8;font-weight:600}
 
-  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
   @media(max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{padding:14px 15px 13px}
+  .card textarea#msgBox{min-height:92px}
+  .logs{height:185px}
+  .subfold{margin-top:10px;border:1px solid var(--line);border-radius:10px;background:#fbfcfe;padding:0 11px}
+  .subfold>summary{cursor:pointer;padding:8px 0;font-size:12.5px;font-weight:600;color:var(--ink2);list-style:none;
+    display:flex;align-items:center;justify-content:space-between;user-select:none}
+  .subfold>summary::-webkit-details-marker{display:none}
+  .subfold>summary::after{content:'展开 ▾';font-size:11px;font-weight:400;color:#8b93a7}
+  .subfold[open]>summary::after{content:'收起 ▴'}
+  .subfold[open]{padding-bottom:11px}
+  details.fold-card{padding:0}
+  details.fold-card>summary{cursor:pointer;padding:12px 15px;font-size:14px;font-weight:600;list-style:none;
+    display:flex;align-items:center;justify-content:space-between;gap:10px;user-select:none}
+  details.fold-card>summary::-webkit-details-marker{display:none}
+  details.fold-card>summary small{font-weight:400;font-size:12px;color:var(--ink2);margin-left:8px}
+  details.fold-card>summary::after{content:'展开 ▾';font-size:12px;font-weight:400;color:var(--ink2);margin-left:auto}
+  details.fold-card[open]>summary::after{content:'收起 ▴'}
+  details.fold-card .fold-body{padding:0 15px 14px;border-top:1px solid var(--line)}
+  .dev-panel{border-color:#c7d2fe;background:#0f172a;color:#e2e8f0}
+  .dev-panel h2{color:#f8fafc}
+  .dev-panel .hint{color:#94a3b8}
+  .dev-shield{padding:7px 10px;border-radius:8px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.32);
+    color:#6ee7b7;font-size:12px;margin-bottom:10px}
+  .dev-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+  .dev-tab{padding:4px 10px;font-size:12px;border-radius:99px;border:1px solid #334155;background:#1e293b;
+    color:#cbd5e1;cursor:pointer}
+  .dev-tab.active{background:#2563eb;border-color:#2563eb;color:#fff;font-weight:600}
+  .dev-pre{margin:8px 0 0;max-height:240px;overflow:auto;background:#020617;border:1px solid #1e293b;
+    border-radius:9px;padding:10px 12px;font:12px/1.55 ui-monospace,Consolas,monospace;color:#cbd5e1;white-space:pre-wrap;word-break:break-word}
 
   /* 多选下拉（选群/好友） */
   .msel{position:relative}
@@ -157,9 +192,17 @@
 <div class="wrap">
 
   <header class="rise">
-    <h1>微信定时群发控制台</h1>
-    <p class="sub">UIA 语义控件驱动微信 4.x · 不依赖鼠标坐标与窗口位置 · 每次发送自动截图存档</p>
-    <p class="sub" id="dataRootLine" style="margin-top:6px"></p>
+    <div>
+      <h1>微信定时群发控制台</h1>
+      <p class="sub">UIA 语义控件驱动微信 4.x · 每次发送自动截图存档 · 支持群聊/私聊分类与双开并行</p>
+      <p class="sub" id="dataRootLine" style="margin-top:3px"></p>
+    </div>
+    <div class="row">
+      <label class="dev-switch" id="devSwitchLbl" title="开启后显示脱敏的后端堆栈、接口耗时与报错，不含任何账号/联系人/消息正文">
+        <input type="checkbox" id="devModeChk">
+        <span>开发者模式</span>
+      </label>
+    </div>
   </header>
 
   <div class="grid">
@@ -213,8 +256,8 @@
     </section>
 
     <section class="card rise" style="animation-delay:.1s">
-      <h2>2 · 消息内容</h2>
-      <p class="hint">选择解析方式：<b>每行一条</b>适合一句句话；<b>多行消息</b>适合带换行的清单/通知</p>
+      <h2>2 · 消息与素材</h2>
+      <p class="hint">选择解析方式：<b>每行一条</b>适合一句句话；<b>多行消息</b>适合用 <code>---</code> 分隔的长通知</p>
 
       <div class="seg" id="modeSeg">
         <button class="seg-item active" data-mode="line" type="button">
@@ -226,150 +269,150 @@
       </div>
 
       <textarea id="msgBox" placeholder="在这里输入要发送的消息…" aria-label="消息内容编辑区"></textarea>
-      <div class="row" style="margin-top:10px">
+      <div class="row" style="margin-top:8px">
         <button class="btn" id="saveMsgs" type="button">保存到 messages.txt</button>
         <button class="btn" id="reloadMsgs" type="button">重新读取</button>
         <span class="pill" id="msgCount">–</span>
         <span class="pill" id="msgMode" style="color:#2563eb">–</span>
       </div>
       <div class="note" id="modeTip" style="display:none"></div>
-    </section>
 
-    <section class="card rise" style="animation-delay:.125s">
-      <h2>2.5 · 素材（图片 / 文件）</h2>
-      <p class="hint">不填就只发文字。素材通过<b>剪贴板粘贴</b>送进微信输入框——
-        微信工具栏没有「发送图片」入口，这是唯一不依赖鼠标坐标的路径。</p>
-
-      <div class="seg" id="mediaSourceSeg">
-        <button class="seg-item" data-src="folder" type="button">
-          文件夹轮转<small>扫目录，按目标轮流取</small>
-        </button>
-        <button class="seg-item" data-src="list" type="button">
-          路径列表<small>txt 里每行一个路径</small>
-        </button>
-        <button class="seg-item" data-src="picked" type="button">
-          手动选文件<small>点下面的按钮挑文件</small>
-        </button>
-        <button class="seg-item active" data-src="none" type="button">
-          不发送素材<small>只发文字</small>
-        </button>
-      </div>
-
-      <div id="mediaFolderRow" style="display:none;margin-top:10px">
-        <label class="lbl" for="mediaFolder">素材文件夹</label>
-      <input id="mediaFolder" type="text" placeholder="例如 D:\素材\图片">
-        <label class="chk" style="margin-top:8px">
-          <input type="checkbox" id="mediaOnlyImages" checked>
-          <span>只发图片（取消勾选则目录里允许的文件都会发）</span>
-        </label>
-      </div>
-
-      <div id="mediaListRow" style="display:none;margin-top:10px">
-        <label class="lbl" for="mediaListFile">路径列表文件（每行一个绝对路径）</label>
-      <input id="mediaListFile" type="text" placeholder="例如 D:\素材\paths.txt">
-      </div>
-
-      <div id="mediaPickedRow" style="display:none;margin-top:10px">
-        <label class="lbl">已选文件</label>
-        <div id="mediaPickedList" class="note" style="display:block">还没有选文件</div>
-        <div class="row" style="margin-top:8px">
-          <button class="btn" id="pickFiles" type="button">选择文件…</button>
-          <button class="btn" id="clearFiles" type="button">清空</button>
+      <details class="subfold" id="mediaFold">
+        <summary>素材（图片 / 文件，默认只发文字）</summary>
+        <div class="seg" id="mediaSourceSeg">
+          <button class="seg-item" data-src="folder" type="button">
+            文件夹轮转<small>扫目录，按目标轮流取</small>
+          </button>
+          <button class="seg-item" data-src="list" type="button">
+            路径列表<small>txt 里每行一个路径</small>
+          </button>
+          <button class="seg-item" data-src="picked" type="button">
+            手动选文件<small>点下面的按钮挑文件</small>
+          </button>
+          <button class="seg-item active" data-src="none" type="button">
+            不发送素材<small>只发文字</small>
+          </button>
         </div>
-        <input id="mediaFileInput" type="file" multiple style="display:none">
-      </div>
 
-      <div class="row" style="margin-top:12px">
-        <label class="lbl" style="margin:0" for="mediaFirst">素材与文字顺序</label>
-      <select id="mediaFirst">
-          <option value="1" selected>先发素材，再发文字</option>
-          <option value="0">先发文字，再发素材</option>
-        </select>
-        <label class="lbl" style="margin:0 0 0 12px" for="mediaAssign">分配方式</label>
-      <select id="mediaAssign">
-          <option value="rotate" selected>轮流取（每个目标不同）</option>
-          <option value="shuffle">打乱后轮流（当天可复现）</option>
-          <option value="same">每个目标都发全部</option>
-        </select>
-        <button class="btn" id="previewMedia" type="button">预览素材</button>
-        <span class="pill" id="mediaCount">–</span>
-      </div>
-      <div class="note" id="mediaTip" style="display:none"></div>
-    </section>
+        <div id="mediaFolderRow" style="display:none;margin-top:8px">
+          <label class="lbl" for="mediaFolder">素材文件夹</label>
+          <input id="mediaFolder" type="text" placeholder="例如 D:\素材\图片">
+          <label class="chk" style="margin-top:6px">
+            <input type="checkbox" id="mediaOnlyImages" checked>
+            <span>只发图片（取消勾选则目录里允许的文件都会发）</span>
+          </label>
+        </div>
 
-    <section class="card rise" style="animation-delay:.14s">
-      <h2>2.7 · 内容编排（定时投放）</h2>
-      <p class="hint">按运营方案：<b>每天 1 条</b>固定时间发「当日引导语 + 原文案」，
-        原文案<b>一字不改</b>；文案发出 <b>30 分钟</b>后补发资料钩子，
-        钩子只在<b>周二/周四/周六</b>投，避免刷屏被踢。</p>
+        <div id="mediaListRow" style="display:none;margin-top:8px">
+          <label class="lbl" for="mediaListFile">路径列表文件（每行一个绝对路径）</label>
+          <input id="mediaListFile" type="text" placeholder="例如 D:\素材\paths.txt">
+        </div>
 
-      <div class="row" style="margin-bottom:10px">
-        <label class="chk" style="margin:0">
-          <input type="checkbox" id="useCampaign">
-          <span>启用内容编排（关闭则用下面的「消息池 + 间隔」模式）</span>
-        </label>
-      </div>
-
-      <div id="campaignBox" style="display:none">
-        <div class="row">
-          <label class="lbl" style="margin:0" for="startAt">每天起始时间</label>
-      <input id="startAt" type="time" value="20:00" style="width:130px">
-          <label class="lbl" style="margin:0 0 0 14px" for="hookDelay">钩子延迟（分钟）</label>
-      <input id="hookDelay" type="number" min="0" step="5" value="30" style="width:90px">
-          <label class="lbl" style="margin:0 0 0 14px" for="weeklyCap">每群每周上限</label>
-      <input id="weeklyCap" type="number" min="0" step="1" value="0" style="width:90px">
-          <span class="pill" id="weekInfo">–</span>
+        <div id="mediaPickedRow" style="display:none;margin-top:8px">
+          <label class="lbl">已选文件</label>
+          <div id="mediaPickedList" class="note" style="display:block">还没有选文件</div>
+          <div class="row" style="margin-top:8px">
+            <button class="btn" id="pickFiles" type="button">选择文件…</button>
+            <button class="btn" id="clearFiles" type="button">清空</button>
+          </div>
+          <input id="mediaFileInput" type="file" multiple style="display:none">
         </div>
 
         <div class="row" style="margin-top:10px">
-          <label class="lbl" style="margin:0">钩子投放日</label>
-          <span id="hookDays"></span>
+          <label class="lbl" style="margin:0" for="mediaFirst">顺序</label>
+          <select id="mediaFirst" style="width:auto">
+            <option value="1" selected>先发素材，再发文字</option>
+            <option value="0">先发文字，再发素材</option>
+          </select>
+          <label class="lbl" style="margin:0 0 0 8px" for="mediaAssign">分配</label>
+          <select id="mediaAssign" style="width:auto">
+            <option value="rotate" selected>轮流取（每个目标不同）</option>
+            <option value="shuffle">打乱后轮流（当天可复现）</option>
+            <option value="same">每个目标都发全部</option>
+          </select>
+          <button class="btn" id="previewMedia" type="button">预览素材</button>
+          <span class="pill" id="mediaCount">–</span>
+        </div>
+        <div class="note" id="mediaTip" style="display:none"></div>
+      </details>
+
+      <details class="subfold" id="campaignFold">
+        <summary>内容编排（定时投放，可选）</summary>
+        <p class="hint" style="margin-bottom:8px">每天固定时间发「当日引导语 + 原文案」，延迟补发资料钩子。</p>
+        <div class="row" style="margin-bottom:8px">
+          <label class="chk" style="margin:0">
+            <input type="checkbox" id="useCampaign">
+            <span>启用内容编排（关闭则用「消息池 + 间隔」模式）</span>
+          </label>
         </div>
 
-        <div class="row" style="margin-top:10px">
-          <button class="btn" id="saveSchedule" type="button">保存调度配置</button>
-          <button class="btn" id="reloadSchedule" type="button">重新读取</button>
-          <button class="btn" id="resetWeek" type="button">清空本周计数</button>
-          <span class="pill" id="campSummary">–</span>
-        </div>
+        <div id="campaignBox" style="display:none">
+          <div class="row">
+            <label class="lbl" style="margin:0" for="startAt">起始时间</label>
+            <input id="startAt" type="time" value="20:00" style="width:120px">
+            <label class="lbl" style="margin:0 0 0 8px" for="hookDelay">钩子延迟(分)</label>
+            <input id="hookDelay" type="number" min="0" step="5" value="30" style="width:80px">
+            <label class="lbl" style="margin:0 0 0 8px" for="weeklyCap">每周上限</label>
+            <input id="weeklyCap" type="number" min="0" step="1" value="0" style="width:76px">
+            <span class="pill" id="weekInfo">–</span>
+          </div>
 
-        <div class="preview" id="campPreview" style="display:none;margin-top:12px"></div>
-        <div class="note" id="campTip" style="display:none"></div>
-      </div>
+          <div class="row" style="margin-top:8px">
+            <label class="lbl" style="margin:0">钩子投放日</label>
+            <span id="hookDays"></span>
+          </div>
+
+          <div class="row" style="margin-top:8px">
+            <button class="btn" id="saveSchedule" type="button">保存调度配置</button>
+            <button class="btn" id="reloadSchedule" type="button">重新读取</button>
+            <button class="btn" id="resetWeek" type="button">清空本周计数</button>
+            <span class="pill" id="campSummary">–</span>
+          </div>
+
+          <div class="preview" id="campPreview" style="display:none;margin-top:10px"></div>
+          <div class="note" id="campTip" style="display:none"></div>
+        </div>
+      </details>
     </section>
 
     <section class="card rise" style="animation-delay:.15s">
-      <h2>3 · 计划参数</h2>
-      <p class="hint">随机种子固定为当天日期，同一天的计划可复现。
-        默认 <b>1 轮</b>，每轮条数填 <b>0</b> 表示「跟随已选目标数」——每个群/好友恰好发 1 条。
-        间隔是<b>相邻两条消息之间</b>的随机等待（均约 5 分钟，30 个目标 ≈ 2.5 小时）</p>
-      <div class="row" style="gap:12px">
-        <div style="flex:1;min-width:90px">
+      <h2>3 · 计划参数与自动任务</h2>
+      <p class="hint">每轮条数填 <b>0</b> 表示跟随已选目标数（每个目标发 1 条）</p>
+      <div class="row" style="gap:10px">
+        <div style="flex:1;min-width:75px">
           <label style="margin-top:0" for="rounds">轮数</label>
-      <input type="number" id="rounds" value="1" min="1" max="50">
+          <input type="number" id="rounds" value="1" min="1" max="50">
         </div>
-        <div style="flex:1;min-width:110px">
-          <label style="margin-top:0" for="perRound">每轮条数（0=跟随目标数）</label>
-      <input type="number" id="perRound" value="0" min="0" max="200">
+        <div style="flex:1;min-width:95px">
+          <label style="margin-top:0" for="perRound">每轮条数</label>
+          <input type="number" id="perRound" value="0" min="0" max="200">
         </div>
-        <div style="flex:1;min-width:100px">
-          <label style="margin-top:0" for="iMin">每条间隔下限(分)</label>
-      <input type="number" id="iMin" value="4" step="0.5" min="0.1">
+        <div style="flex:1;min-width:90px">
+          <label style="margin-top:0" for="iMin">最小间隔(分)</label>
+          <input type="number" id="iMin" value="4" step="0.5" min="0.1">
         </div>
-        <div style="flex:1;min-width:100px">
-          <label style="margin-top:0" for="iMax">每条间隔上限(分)</label>
-      <input type="number" id="iMax" value="6" step="0.5" min="0.1">
+        <div style="flex:1;min-width:90px">
+          <label style="margin-top:0" for="iMax">最大间隔(分)</label>
+          <input type="number" id="iMax" value="6" step="0.5" min="0.1">
         </div>
       </div>
-      <div class="row" style="margin-top:12px">
+      <div class="row" style="margin-top:10px">
         <button class="btn primary" id="genPlan" type="button">生成计划预览</button>
         <span class="pill" id="planSum">–</span>
       </div>
       <div class="preview" id="planPreview" style="display:none"></div>
+
+      <div class="sep" style="margin:12px 0 10px"></div>
+      <div class="row" style="gap:7px">
+        <button class="btn" id="saveAutoTargets" type="button">存为自动任务</button>
+        <button class="btn" id="saveDualAutoBtn" type="button">保存双账号自动任务</button>
+        <button class="btn" id="autoRunNow" type="button">立刻跑一轮</button>
+      </div>
+      <div class="note" id="autoBox" style="display:block;margin-top:8px">–</div>
     </section>
 
     <section class="card rise" style="animation-delay:.2s">
-      <h2>4 · 执行</h2>
+      <h2>4 · 执行与状态</h2>
       <p class="hint">开始前请确认微信已登录且窗口可恢复</p>
       <div class="row">
         <button class="btn primary" id="startBtn" type="button">开始发送</button>
@@ -380,7 +423,7 @@
       </div>
       <div class="note" id="dualSummary" style="display:none"></div>
       <div class="bar"><i id="bar"></i></div>
-      <div class="metrics" style="margin-top:12px">
+      <div class="metrics" style="margin-top:10px">
         <div class="metric"><div class="k">当前轮</div><div class="v" id="pRound">0/0</div></div>
         <div class="metric"><div class="k">成功</div><div class="v ok" id="pSent">0</div></div>
         <div class="metric"><div class="k">失败</div><div class="v bad" id="pFail">0</div></div>
@@ -389,262 +432,257 @@
       <div id="acctProgressBox" class="acct-progress" style="display:none"></div>
       <div class="warn" id="wxWarn" style="display:none">未检测到微信窗口，请先启动并登录微信。</div>
 
-      <div class="row" style="margin-top:12px">
-        <button class="btn" id="runDoctor" type="button">健康自检</button>
-        <span class="pill" id="doctorMsg">未检查</span>
-      </div>
-      <div class="preview" id="doctorBox" style="display:none;margin-top:10px"></div>
+      <details class="subfold" id="diagFold">
+        <summary>健康自检与失败补发</summary>
+        <div class="row" style="margin-top:4px">
+          <button class="btn" id="runDoctor" type="button">健康自检</button>
+          <span class="pill" id="doctorMsg">未检查</span>
+        </div>
+        <div class="preview" id="doctorBox" style="display:none;margin-top:8px"></div>
 
-      <div class="row" style="margin-top:12px">
-        <button class="btn" id="reloadFails" type="button">查看待补发</button>
-        <button class="btn primary" id="retryFails" type="button">一键补发</button>
-        <button class="btn" id="clearFails" type="button">清理已解决</button>
-        <span class="pill" id="failMsg">–</span>
-      </div>
-      <div class="preview" id="failBox" style="display:none;margin-top:10px"></div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn" id="reloadFails" type="button">查看待补发</button>
+          <button class="btn primary" id="retryFails" type="button">一键补发</button>
+          <button class="btn" id="clearFails" type="button">清理已解决</button>
+          <span class="pill" id="failMsg">–</span>
+        </div>
+        <div class="preview" id="failBox" style="display:none;margin-top:8px"></div>
+      </details>
     </section>
 
-    <section class="card rise full" style="animation-delay:.23s">
-      <h2>5 · 线索与周报</h2>
-      <p class="hint">方案的重心不在「发」而在「收」。这里轮询本地数据库找出
-        <b>主动私聊你的群友</b>（无需 hook），登记成线索并跟踪跟进状态。</p>
-
-      <div class="row" style="margin-bottom:10px">
-        <button class="btn primary" id="pollInbox" type="button">拉取新私聊</button>
-        <button class="btn" id="reloadLeads" type="button">刷新线索</button>
-        <button class="btn" id="exportLeads" type="button">导出 CSV</button>
-        <button class="btn" id="reloadReport" type="button">刷新周报</button>
-        <button class="btn" id="testNotify" type="button">测试通知</button>
-        <select id="leadFilter" style="width:150px" aria-label="按跟进状态筛选线索">
-          <option value="">全部线索</option>
-          <option value="new">待筛选</option>
-          <option value="material">已发资料</option>
-          <option value="escalated">已转组长</option>
-          <option value="won">已成交</option>
-          <option value="nurture">长期培育</option>
-          <option value="invalid">无效</option>
-        </select>
-        <span class="pill" id="leadCount">–</span>
-      </div>
-
-      <div class="metrics" id="kpiBox" style="grid-template-columns:repeat(6,1fr)"></div>
-
-      <div id="reportTip" class="note" style="display:none;margin-top:10px"></div>
-
-      <div class="preview" id="leadsBox" style="display:none;margin-top:12px"></div>
-
-      <h3 style="margin:16px 0 6px;font-size:13px">群管理（降频 / 退出）</h3>
-      <p class="hint" style="margin-top:0">方案要求「连续两周主动私聊 &lt;3 人的群降频或退出」。
-        这里可以把周报的建议一键落成状态：<b>降频</b>=隔天发，<b>暂停</b>=完全不发。</p>
-      <div class="row" style="margin-bottom:10px">
-        <button class="btn" id="reloadTargets" type="button">刷新</button>
-        <button class="btn" id="applyCuts" type="button">把砍群建议落为「降频」</button>
-        <span class="pill" id="targetMsg">–</span>
-      </div>
-      <div class="preview" id="targetBox" style="display:none"></div>
-    </section>
-
-    <section class="card rise full" style="animation-delay:.26s">
-      <h2>6 · 设置与运维</h2>
-      <p class="hint">全部设置已拆成独立页面，避免主界面越滚越长。
-        下面几个是最常用的状态入口，改参数请点「打开设置页」。</p>
-
-      <div class="row" style="margin-bottom:12px">
-        <button class="btn primary" id="openSettings" type="button">打开设置页</button>
-        <button class="btn" id="saveAutoTargets" type="button">把当前选择存为自动任务</button>
-        <button class="btn" id="saveDualAutoBtn" type="button">保存双账号自动任务</button>
-        <button class="btn" id="autoRunNow" type="button">立刻跑一轮</button>
-        <button class="btn" id="cleanupNow" type="button">清理截图与日志</button>
-      </div>
-
-      <div class="note" id="autoBox" style="display:block">–</div>
-
-      <div class="row" style="margin-top:12px">
-        <label class="chk" style="margin:0">
-          <input type="checkbox" id="autostartChk">
-          <span>开机自启（登录 Windows 后自动运行本程序）</span>
-        </label>
-        <span class="pill" id="autostartMsg">–</span>
-      </div>
-      <p class="hint" style="margin:6px 0 0">自动运行要生效，程序得先在跑。
-        勾上这个才算真正无人值守——否则每天还得手动开一次程序。</p>
-
-      <p class="hint" style="margin-top:12px">备份恢复、发送时段、限额、冷却、
-        关键词等全部在设置页里。</p>
-
-      <div class="sep"></div>
-
-      <div class="row" style="align-items:baseline">
-        <div style="flex:1;min-width:220px">
-          <div style="font-size:12px;color:var(--ink2)">当前版本</div>
-          <div id="verNow" style="font-size:17px;font-weight:650;letter-spacing:-.2px">–</div>
-        </div>
-        <button class="btn" id="checkUpdate" type="button">检查更新</button>
-        <a class="btn" id="panBtn" href="#" target="_blank" rel="noopener"
-           title="国内访问 GitHub 慢时用这个">百度网盘下载</a>
-      </div>
-      <p class="hint" id="panHint" style="margin:6px 0 0"></p>
-
-      <div class="row" style="margin-top:10px">
-        <label class="chk" style="margin:0">
-          <input type="checkbox" id="shotChk">
-          <span>发送后自动截图存档</span>
-        </label>
-        <span class="pill" id="shotMsg">–</span>
-      </div>
-      <p class="hint" style="margin:6px 0 0">关掉后不再往 <code>shots/</code> 写图，
-        省磁盘也不留聊天画面；发送与回读校验不受影响。</p>
-
-      <!-- 检查结果面板：默认隐藏，查到结果再展开 -->
-      <div id="updBox" class="updbox" hidden>
-        <div class="row" style="align-items:center;gap:10px">
-          <span class="dot" id="updDot"></span>
-          <b id="updTitle" style="font-size:13px">–</b>
-          <span class="pill" id="updMeta" style="margin-left:auto"></span>
-        </div>
-        <div id="updNotes" class="updnotes" hidden></div>
-        <div class="row" id="updActions" style="margin-top:10px" hidden>
-          <button class="btn primary" id="updDownload" type="button">下载安装包</button>
-          <a class="btn" id="updPage" href="#" target="_blank" rel="noopener">打开发布页</a>
-          <span class="pill" id="updProg"></span>
-        </div>
-      </div>
-
-      <div id="dataRootBox" class="dataroot">
-        <style>
-          /* 只作用于本卡片，不改全局样式文件 */
-          #dataRootBox { margin-top:14px; padding:12px 14px; border:1px solid var(--line);
-                         border-radius:10px; background:#fbfcfe;
-                         transition: box-shadow .22s var(--ease), border-color .22s var(--ease); }
-          #dataRootBox:hover { border-color:#b9cdf3; box-shadow:0 2px 12px rgba(37,99,235,.08); }
-          #dataRootBox .dr-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
-          #dataRootBox .dr-path { font-family:ui-monospace,Consolas,monospace; font-size:12px;
-                                  color:var(--ink2); word-break:break-all; }
-          #dataRootBox .dr-detail { max-height:0; opacity:0; overflow:hidden;
-                                    transition:max-height .32s var(--ease), opacity .28s var(--ease); }
-          #dataRootBox.open .dr-detail { max-height:260px; opacity:1; }
-          #dataRootBox .dr-actions { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
-          #dataRootBox button { transition:transform .16s var(--ease), box-shadow .2s var(--ease); }
-          #dataRootBox button:active { transform:scale(.96); }
-          #dataRootBox .dr-msg { opacity:0; transform:translateY(-4px);
-                                 transition:opacity .25s var(--ease), transform .25s var(--ease); }
-          #dataRootBox .dr-msg.show { opacity:1; transform:none; }
-        </style>
-        <div class="dr-head">
-          <b style="font-size:13px">用户数据目录</b>
-          <span class="pill" id="drTag">读取中</span>
-          <button class="btn" id="drToggle" type="button" style="margin-left:auto">详情</button>
-        </div>
-        <div class="dr-path" id="drPath" style="margin-top:6px">—</div>
-        <div class="dr-detail" id="drDetail">
-          <p class="hint" style="margin:10px 0 0">
-            用户数据保存在安装目录<strong>之外</strong>的同级目录，升级、覆盖安装、卸载都不会删除它；
-            下载的安装包也放在这里的 <code>updates/</code> 下，不在安装目录内。
-            这里不是 <code>~</code> / <code>%APPDATA%</code>。
-          </p>
-          <div class="dr-actions">
-            <button class="btn" id="drPick" type="button">自定义目录…</button>
-            <button class="btn" id="drReset" type="button">恢复默认</button>
-            <button class="btn" id="drReveal" type="button">打开目录</button>
-          </div>
-          <div class="hint dr-msg" id="drMsg"></div>
-        </div>
-      </div>
-    </section>
-
-    <section class="card rise full" style="animation-delay:.27s" id="myPanel">
-      <style>
-        /* 只作用于本面板，不改全局样式文件 */
-        #myResults { transition: opacity .28s var(--ease), transform .28s var(--ease); }
-        #myResults.rise { animation: rise .4s var(--ease) both; }
-        #myResults.out { opacity: 0; transform: translateY(8px); }
-        #myResults img { transition: transform .2s var(--ease), box-shadow .2s var(--ease); }
-        #myResults img:hover { transform: scale(1.07);
-                               box-shadow: 0 4px 14px rgba(37,99,235,.28); }
-        #myStart, #myStop, #myDump { transition: transform .16s var(--ease),
-                                                  box-shadow .2s var(--ease); }
-        #myStart:active, #myStop:active, #myDump:active { transform: scale(.96); }
-        #myHelp { transition: opacity .25s var(--ease); }
-      </style>
-      <h2>7 · 我的群消息</h2>
-      <p class="hint">把「本人在某个群里发过什么」找出来。
-        <strong>昵称全自动识别</strong>：从微信本地资料里按群读取你自己的显示名，
-        选中多少个群、各群昵称不一样都能各自对上，不用手填。
-        界面截屏走微信「查找聊天记录 → 群成员 → 本人」拿视觉凭证；
-        本地库导出直接读已解密的聊天库，更快更全，不动微信窗口。</p>
-
-      <div class="row" style="align-items:flex-end">
-        <div style="flex:2;min-width:210px">
-          <label for="myMode">方式</label>
-          <select id="myMode">
-            <option value="ui">界面截屏</option>
-            <option value="db">本地库导出</option>
-            <option value="both" selected>两者都要</option>
-          </select>
-        </div>
-        <div style="flex:1;min-width:130px">
-          <label for="myPages">最多翻几屏</label>
-          <input type="number" id="myPages" value="3" min="1" max="10">
-        </div>
-        <div style="flex:1;min-width:130px">
-          <label for="myNickExtra">补充昵称（可留空）</label>
-          <input type="text" id="myNickExtra"
-                 placeholder="识别不到时才填">
-        </div>
-      </div>
-
-      <div class="row" style="margin-top:12px">
-        <button class="btn primary" id="myStart" type="button">开始查找</button>
-        <button class="btn" id="myStop" type="button" disabled>停止</button>
-        <button class="btn" id="myDump" type="button"
-                title="微信改版导致找不到按钮时，用它导出真实控件名">探测控件树</button>
-        <span class="pill" id="myMsg">未开始</span>
-      </div>
-
-      <div class="note" id="myHelp" style="display:block">
-        提示：先在「1 · 账号与目标」勾选要查的群。昵称从微信本地资料自动读取，
-        不同群会各自使用你在该群的群昵称；若某个群始终匹配不到，才在上方补一个名字。
-        方式选「界面截屏」时请把微信窗口从托盘点开并保持在前台；
-        选「本地库导出」则不需要微信窗口，速度也更快。
-      </div>
-
-      <div class="note" id="myAuto" style="display:block">
-        <span class="hint">正在读取微信资料，自动识别你在各群的昵称…</span>
-      </div>
-
-      <!-- 引擎初始化失败：单独一条完整提示，不混进结果表格 -->
-      <div id="myEngineWarn" class="myengine" hidden>
-        <style>
-          #myEngineWarn { margin:10px 0 0; padding:11px 13px; border:1px solid #f0d9a8;
-                          border-radius:10px; background:#fffbf2; white-space:pre-wrap;
-                          font-size:12.5px; line-height:1.65; color:#7a5410;
-                          opacity:0; transform:translateY(-6px);
-                          transition:opacity .3s var(--ease), transform .3s var(--ease); }
-          #myEngineWarn.show { opacity:1; transform:none; }
-          #myEngineWarn.closing { opacity:0; transform:translateY(-6px); }
-          #myEngineWarn .eh { display:flex; align-items:center; gap:10px; margin-bottom:6px; }
-          #myEngineWarn .eh b { font-size:13px; }
-          #myEngineWarn button { margin-left:auto; transition:transform .16s var(--ease); }
-          #myEngineWarn button:active { transform:scale(.94); }
-          #myEngineWarn .body { white-space:pre-wrap; }
-        </style>
-        <div class="eh">
-          <b>界面截屏未启用</b>
-          <span class="hint">本地库导出不受影响</span>
-          <button class="btn" id="myEngineClose" type="button">知道了</button>
-        </div>
-        <div class="body" id="myEngineBody"></div>
-      </div>
-
-      <div class="preview" id="myResults" style="display:none"></div>
-    </section>
-
-    <section class="card rise full" style="animation-delay:.28s">
+    <section class="card rise full" style="animation-delay:.22s">
       <h2>运行日志</h2>
       <p class="hint" id="shotHint">截图保存在 shots/&lt;日期&gt;/ 目录下</p>
       <div class="log-bar" id="logFilterBar" style="display:none"></div>
       <div class="logs" id="logs"><div class="l"><span class="t">等待开始…</span></div></div>
     </section>
+
+    <section class="card rise full dev-panel" id="devPanel" hidden>
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <div>
+          <h2 style="margin:0">开发者诊断面板</h2>
+          <p class="hint" style="margin:2px 0 0">实时查看后端报错堆栈、接口耗时与前端异常（已严格脱敏）</p>
+        </div>
+        <div class="row">
+          <button class="btn" id="devRefresh" type="button">刷新诊断</button>
+          <button class="btn primary" id="devCopy" type="button">复制脱敏报告</button>
+          <button class="btn danger" id="devClear" type="button">清空记录</button>
+        </div>
+      </div>
+      <div class="dev-shield" style="margin-top:10px">
+        已启用隐私脱敏：所有输出自动剔除微信账号（wxid / 群ID）、昵称、联系人、消息正文、本机用户名路径、Token 与密钥。
+      </div>
+      <div class="row" style="gap:10px;margin-top:6px" id="devSummary">
+        <span class="pill" style="color:#cbd5e1">版本: <b id="devVer">–</b></span>
+        <span class="pill" style="color:#cbd5e1">Python: <b id="devPy">–</b></span>
+        <span class="pill" style="color:#cbd5e1">槽位/占位: <b id="devSlots">0 / 0</b></span>
+        <span class="pill" style="color:#fca5a5">报错数: <b id="devErrCnt">0</b></span>
+      </div>
+      <div class="dev-tabs" id="devTabs">
+        <button class="dev-tab active" data-devtab="errors" type="button">异常与报错</button>
+        <button class="dev-tab" data-devtab="requests" type="button">接口流水</button>
+        <button class="dev-tab" data-devtab="logs" type="button">脱敏后端日志</button>
+        <button class="dev-tab" data-devtab="client" type="button">前端异常</button>
+      </div>
+      <pre class="dev-pre" id="devOutput">开启开发者模式后将自动拉取脱敏诊断信息…</pre>
+    </section>
+
+    <details class="card rise full fold-card" style="animation-delay:.24s">
+      <summary>5 · 线索与周报 <small>私聊线索拉取、KPI 周报与群降频管理</small></summary>
+      <div class="fold-body">
+        <div class="row" style="margin:10px 0">
+          <button class="btn primary" id="pollInbox" type="button">拉取新私聊</button>
+          <button class="btn" id="reloadLeads" type="button">刷新线索</button>
+          <button class="btn" id="exportLeads" type="button">导出 CSV</button>
+          <button class="btn" id="reloadReport" type="button">刷新周报</button>
+          <button class="btn" id="testNotify" type="button">测试通知</button>
+          <select id="leadFilter" style="width:150px" aria-label="按跟进状态筛选线索">
+            <option value="">全部线索</option>
+            <option value="new">待筛选</option>
+            <option value="material">已发资料</option>
+            <option value="escalated">已转组长</option>
+            <option value="won">已成交</option>
+            <option value="nurture">长期培育</option>
+            <option value="invalid">无效</option>
+          </select>
+          <span class="pill" id="leadCount">–</span>
+        </div>
+
+        <div class="metrics" id="kpiBox" style="grid-template-columns:repeat(6,1fr)"></div>
+        <div id="reportTip" class="note" style="display:none;margin-top:10px"></div>
+        <div class="preview" id="leadsBox" style="display:none;margin-top:12px"></div>
+
+        <h3 style="margin:14px 0 6px;font-size:13px">群管理（降频 / 退出）</h3>
+        <div class="row" style="margin-bottom:8px">
+          <button class="btn" id="reloadTargets" type="button">刷新</button>
+          <button class="btn" id="applyCuts" type="button">把砍群建议落为「降频」</button>
+          <span class="pill" id="targetMsg">–</span>
+        </div>
+        <div class="preview" id="targetBox" style="display:none"></div>
+      </div>
+    </details>
+
+    <details class="card rise full fold-card" style="animation-delay:.26s" id="myPanel">
+      <summary>6 · 我的群消息 <small>自动识别本人群昵称，截屏或本地库导出</small></summary>
+      <div class="fold-body">
+        <style>
+          #myResults { transition: opacity .28s var(--ease), transform .28s var(--ease); }
+          #myResults.rise { animation: rise .4s var(--ease) both; }
+          #myResults.out { opacity: 0; transform: translateY(8px); }
+          #myResults img { transition: transform .2s var(--ease), box-shadow .2s var(--ease); }
+          #myResults img:hover { transform: scale(1.07);
+                                 box-shadow: 0 4px 14px rgba(37,99,235,.28); }
+          #myStart, #myStop, #myDump { transition: transform .16s var(--ease),
+                                                    box-shadow .2s var(--ease); }
+          #myStart:active, #myStop:active, #myDump:active { transform: scale(.96); }
+          #myHelp { transition: opacity .25s var(--ease); }
+        </style>
+        <div class="row" style="align-items:flex-end;margin-top:10px">
+          <div style="flex:2;min-width:210px">
+            <label for="myMode">方式</label>
+            <select id="myMode">
+              <option value="ui">界面截屏</option>
+              <option value="db">本地库导出</option>
+              <option value="both" selected>两者都要</option>
+            </select>
+          </div>
+          <div style="flex:1;min-width:130px">
+            <label for="myPages">最多翻几屏</label>
+            <input type="number" id="myPages" value="3" min="1" max="10">
+          </div>
+          <div style="flex:1;min-width:130px">
+            <label for="myNickExtra">补充昵称（可留空）</label>
+            <input type="text" id="myNickExtra" placeholder="识别不到时才填">
+          </div>
+        </div>
+
+        <div class="row" style="margin-top:10px">
+          <button class="btn primary" id="myStart" type="button">开始查找</button>
+          <button class="btn" id="myStop" type="button" disabled>停止</button>
+          <button class="btn" id="myDump" type="button" title="微信改版导致找不到按钮时，用它导出真实控件名">探测控件树</button>
+          <span class="pill" id="myMsg">未开始</span>
+        </div>
+
+        <div class="note" id="myHelp" style="display:block">
+          提示：先在「1 · 账号与目标」勾选要查的群，再点「开始查找」。
+        </div>
+        <div class="note" id="myAuto" style="display:block">
+          <span class="hint">正在读取微信资料，自动识别你在各群的昵称…</span>
+        </div>
+
+        <div id="myEngineWarn" class="myengine" hidden>
+          <style>
+            #myEngineWarn { margin:10px 0 0; padding:11px 13px; border:1px solid #f0d9a8;
+                            border-radius:10px; background:#fffbf2; white-space:pre-wrap;
+                            font-size:12.5px; line-height:1.65; color:#7a5410;
+                            opacity:0; transform:translateY(-6px);
+                            transition:opacity .3s var(--ease), transform .3s var(--ease); }
+            #myEngineWarn.show { opacity:1; transform:none; }
+            #myEngineWarn.closing { opacity:0; transform:translateY(-6px); }
+            #myEngineWarn .eh { display:flex; align-items:center; gap:10px; margin-bottom:6px; }
+            #myEngineWarn .eh b { font-size:13px; }
+            #myEngineWarn button { margin-left:auto; transition:transform .16s var(--ease); }
+            #myEngineWarn button:active { transform:scale(.94); }
+            #myEngineWarn .body { white-space:pre-wrap; }
+          </style>
+          <div class="eh">
+            <b>界面截屏未启用</b>
+            <span class="hint">本地库导出不受影响</span>
+            <button class="btn" id="myEngineClose" type="button">知道了</button>
+          </div>
+          <div class="body" id="myEngineBody"></div>
+        </div>
+
+        <div class="preview" id="myResults" style="display:none"></div>
+      </div>
+    </details>
+
+    <details class="card rise full fold-card" style="animation-delay:.28s">
+      <summary>7 · 设置、更新与数据目录 <small>参数设置页、开机自启、截图开关与版本检查</small></summary>
+      <div class="fold-body">
+        <div class="row" style="margin:10px 0">
+          <button class="btn primary" id="openSettings" type="button">打开设置页</button>
+          <button class="btn" id="cleanupNow" type="button">清理截图与日志</button>
+          <label class="chk" style="margin:0 0 0 8px">
+            <input type="checkbox" id="autostartChk">
+            <span>开机自启</span>
+          </label>
+          <span class="pill" id="autostartMsg">–</span>
+          <label class="chk" style="margin:0 0 0 8px">
+            <input type="checkbox" id="shotChk">
+            <span>发送后自动截图存档</span>
+          </label>
+          <span class="pill" id="shotMsg">–</span>
+        </div>
+
+        <div class="sep" style="margin:10px 0"></div>
+
+        <div class="row" style="align-items:baseline">
+          <div style="flex:1;min-width:220px">
+            <div style="font-size:12px;color:var(--ink2)">当前版本</div>
+            <div id="verNow" style="font-size:17px;font-weight:650;letter-spacing:-.2px">–</div>
+          </div>
+          <button class="btn" id="checkUpdate" type="button">检查更新</button>
+          <a class="btn" id="panBtn" href="#" target="_blank" rel="noopener"
+             title="国内访问 GitHub 慢时用这个">百度网盘下载</a>
+        </div>
+        <p class="hint" id="panHint" style="margin:6px 0 0"></p>
+
+        <div id="updBox" class="updbox" hidden>
+          <div class="row" style="align-items:center;gap:10px">
+            <span class="dot" id="updDot"></span>
+            <b id="updTitle" style="font-size:13px">–</b>
+            <span class="pill" id="updMeta" style="margin-left:auto"></span>
+          </div>
+          <div id="updNotes" class="updnotes" hidden></div>
+          <div class="row" id="updActions" style="margin-top:10px" hidden>
+            <button class="btn primary" id="updDownload" type="button">下载安装包</button>
+            <a class="btn" id="updPage" href="#" target="_blank" rel="noopener">打开发布页</a>
+            <span class="pill" id="updProg"></span>
+          </div>
+        </div>
+
+        <div id="dataRootBox" class="dataroot">
+          <style>
+            #dataRootBox { margin-top:12px; padding:12px 14px; border:1px solid var(--line);
+                           border-radius:10px; background:#fbfcfe;
+                           transition: box-shadow .22s var(--ease), border-color .22s var(--ease); }
+            #dataRootBox:hover { border-color:#b9cdf3; box-shadow:0 2px 12px rgba(37,99,235,.08); }
+            #dataRootBox .dr-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+            #dataRootBox .dr-path { font-family:ui-monospace,Consolas,monospace; font-size:12px;
+                                    color:var(--ink2); word-break:break-all; }
+            #dataRootBox .dr-detail { max-height:0; opacity:0; overflow:hidden;
+                                      transition:max-height .32s var(--ease), opacity .28s var(--ease); }
+            #dataRootBox.open .dr-detail { max-height:260px; opacity:1; }
+            #dataRootBox .dr-actions { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
+            #dataRootBox button { transition:transform .16s var(--ease), box-shadow .2s var(--ease); }
+            #dataRootBox button:active { transform:scale(.96); }
+            #dataRootBox .dr-msg { opacity:0; transform:translateY(-4px);
+                                   transition:opacity .25s var(--ease), transform .25s var(--ease); }
+            #dataRootBox .dr-msg.show { opacity:1; transform:none; }
+          </style>
+          <div class="dr-head">
+            <b style="font-size:13px">用户数据目录</b>
+            <span class="pill" id="drTag">读取中</span>
+            <button class="btn" id="drToggle" type="button" style="margin-left:auto">详情</button>
+          </div>
+          <div class="dr-path" id="drPath" style="margin-top:6px">—</div>
+          <div class="dr-detail" id="drDetail">
+            <p class="hint" style="margin:10px 0 0">
+              用户数据保存在安装目录<strong>之外</strong>的同级目录，升级、覆盖安装、卸载都不会删除它；
+              下载的安装包也放在这里的 <code>updates/</code> 下，不在安装目录内。
+              这里不是 <code>~</code> / <code>%APPDATA%</code>。
+            </p>
+            <div class="dr-actions">
+              <button class="btn" id="drPick" type="button">自定义目录…</button>
+              <button class="btn" id="drReset" type="button">恢复默认</button>
+              <button class="btn" id="drReveal" type="button">打开目录</button>
+            </div>
+            <div class="hint dr-msg" id="drMsg"></div>
+          </div>
+        </div>
+      </div>
+    </details>
 
   </div>
 </div>
@@ -2676,7 +2714,10 @@ setMediaSource('none');
 /* 内容编排 */
 $('useCampaign').addEventListener('change', ()=>{
   $('campaignBox').style.display = $('useCampaign').checked ? 'block' : 'none';
-  if($('useCampaign').checked) loadSchedule();
+  if($('useCampaign').checked){
+    if($('campaignFold')) $('campaignFold').open = true;
+    loadSchedule();
+  }
 });
 $('saveSchedule').addEventListener('click', saveSchedule);
 $('reloadSchedule').addEventListener('click', loadSchedule);
@@ -2725,6 +2766,177 @@ $('saveAutoTargets').addEventListener('click', ()=>saveAutoTargets(false));
 if($('saveDualAutoBtn')) $('saveDualAutoBtn').addEventListener('click', ()=>saveAutoTargets(true));
 $('autoRunNow').addEventListener('click', autoRunNow);
 $('autostartChk').addEventListener('change', toggleAutostart);
+
+/* ---------- 开发者模式（严格脱敏，不含账号/联系人/消息正文/密钥） ---------- */
+const devState = {
+  enabled: false,
+  tab: 'errors',
+  timer: null,
+  lastSnapshot: null,
+  clientErrors: []
+};
+
+function redactDevText(raw){
+  let s = raw == null ? '' : String(raw);
+  if(!s) return '';
+  if(API_TOKEN) s = s.split(API_TOKEN).join('<TOKEN>');
+  const secrets = [];
+  for(const a of (state.accountsMeta || [])){
+    if(a && a.account) secrets.push(String(a.account));
+    if(a && a.wxid) secrets.push(String(a.wxid));
+    if(a && a.nickname) secrets.push(String(a.nickname));
+  }
+  for(const it of (state.instances || [])){
+    if(it && it.account) secrets.push(String(it.account));
+    if(it && it.wxid) secrets.push(String(it.wxid));
+    if(it && it.nickname) secrets.push(String(it.nickname));
+  }
+  secrets.sort((a, b) => b.length - a.length);
+  for(const sec of secrets){
+    if(sec && sec.length >= 2) s = s.split(sec).join('<USER_INFO>');
+  }
+  s = s.replace(/\bwxid_[A-Za-z0-9_-]{3,}\b/g, '<WXID>');
+  s = s.replace(/\b[A-Za-z0-9_.-]+@(?:chatroom|openim)\b/g, '<ROOM_ID>');
+  s = s.replace(/\bgh_[A-Za-z0-9_-]{3,}\b/g, '<GH_ID>');
+  s = s.replace(/\b[0-9a-fA-F]{32,}\b/g, '<HEX_SECRET>');
+  s = s.replace(/([A-Za-z]:\\Users\\)[^\\/\s"']+/gi, '$1<USER>');
+  s = s.replace(/([?&](?:account|target|username|name|manual|path|token)=)[^&\s"']+/g, '$1<REDACTED>');
+  return s.length > 1500 ? (s.slice(0, 1500) + '...(truncated)') : s;
+}
+
+function recordClientDevError(kind, msg){
+  const ts = new Date().toTimeString().slice(0, 8);
+  devState.clientErrors.unshift({ ts, kind: String(kind || 'error'), msg: redactDevText(msg) });
+  if(devState.clientErrors.length > 50) devState.clientErrors.length = 50;
+  if(devState.enabled) renderDevPanel();
+}
+
+const _baseApiForDev = api;
+api = async function(path, opts){
+  try{
+    return await _baseApiForDev(path, opts);
+  }catch(err){
+    const cleanPath = String(path || '').split('?')[0];
+    if(!cleanPath.startsWith('/api/dev/')){
+      recordClientDevError('API ' + ((opts && opts.method) || 'GET') + ' ' + cleanPath, (err && err.message) || 'failed');
+    }
+    throw err;
+  }
+};
+
+window.addEventListener('error', (ev)=>{
+  recordClientDevError('window.error', (ev && ev.message) || 'Script error');
+});
+window.addEventListener('unhandledrejection', (ev)=>{
+  const r = ev && ev.reason;
+  recordClientDevError('unhandledrejection', (r && (r.stack || r.message)) || String(r || 'rejected'));
+});
+
+function renderDevPanel(){
+  const snap = devState.lastSnapshot;
+  const out = $('devOutput');
+  if(!out) return;
+  if(snap){
+    if($('devVer')) $('devVer').textContent = snap.version || 'dev';
+    if($('devPy')) $('devPy').textContent = snap.python_version || '-';
+    if($('devSlots') && snap.runtime){
+      $('devSlots').textContent = (snap.runtime.active_slots || 0) + ' / ' + (snap.runtime.reserving_count || 0);
+    }
+    const errTotal = (snap.recent_errors ? snap.recent_errors.length : 0) + devState.clientErrors.length;
+    if($('devErrCnt')) $('devErrCnt').textContent = String(errTotal);
+  }
+  const tab = devState.tab;
+  let text = '';
+  if(tab === 'client'){
+    text = devState.clientErrors.length
+      ? devState.clientErrors.map(e => `[${e.ts}] [${e.kind}] ${e.msg}`).join('\n')
+      : '（暂无前端 JS 或请求异常）';
+  }else if(!snap){
+    text = '正在拉取后端脱敏诊断…';
+  }else if(tab === 'errors'){
+    const errs = snap.recent_errors || [];
+    text = errs.length
+      ? errs.slice().reverse().map(e => `[${e.ts}] [${e.source}] ${e.message}${e.trace ? '\n' + e.trace : ''}`).join('\n\n')
+      : '（后端异常堆栈为空）';
+  }else if(tab === 'requests'){
+    const reqs = snap.recent_requests || [];
+    text = reqs.length
+      ? reqs.slice().reverse().map(r => `[${r.ts}] ${r.method} ${r.path} -> ${r.status} (${r.elapsed_ms}ms)${r.error ? ' | ' + r.error : ''}`).join('\n')
+      : '（暂无接口请求流水）';
+  }else if(tab === 'logs'){
+    const logs = snap.recent_logs || [];
+    text = logs.length
+      ? logs.slice().reverse().map(l => `[${l.time}] [${l.level}] ${l.msg}`).join('\n')
+      : '（暂无后端日志）';
+  }
+  out.textContent = text;
+}
+
+async function refreshDevDiagnostics(){
+  if(!devState.enabled) return;
+  try{
+    devState.lastSnapshot = await _baseApiForDev('/api/dev/diagnostics');
+  }catch(e){
+    devState.lastSnapshot = {
+      version: '-', python_version: '-', runtime: { active_slots: 0, reserving_count: 0 },
+      recent_errors: [{ ts: new Date().toTimeString().slice(0,8), source: 'dev', message: redactDevText(e.message), trace: '' }],
+      recent_requests: [], recent_logs: []
+    };
+  }
+  renderDevPanel();
+}
+
+function setDevMode(on){
+  devState.enabled = Boolean(on);
+  try{ localStorage.setItem('wcs_dev_mode', devState.enabled ? '1' : '0'); }catch(_){}
+  const chk = $('devModeChk');
+  const lbl = $('devSwitchLbl');
+  const panel = $('devPanel');
+  if(chk) chk.checked = devState.enabled;
+  if(lbl) lbl.classList.toggle('on', devState.enabled);
+  if(panel) panel.hidden = !devState.enabled;
+  clearInterval(devState.timer);
+  devState.timer = null;
+  if(devState.enabled){
+    refreshDevDiagnostics();
+    devState.timer = setInterval(refreshDevDiagnostics, 3000);
+  }
+}
+
+if($('devModeChk')) $('devModeChk').addEventListener('change', ()=>setDevMode($('devModeChk').checked));
+if($('devRefresh')) $('devRefresh').addEventListener('click', refreshDevDiagnostics);
+if($('devClear')) $('devClear').addEventListener('click', async ()=>{
+  devState.clientErrors = [];
+  try{ await _baseApiForDev('/api/dev/clear', {method:'POST'}); }catch(_){}
+  await refreshDevDiagnostics();
+  toast('诊断记录已清空');
+});
+if($('devCopy')) $('devCopy').addEventListener('click', async ()=>{
+  const report = JSON.stringify({
+    redacted: true,
+    backend: devState.lastSnapshot || null,
+    client_errors: devState.clientErrors
+  }, null, 2);
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      await navigator.clipboard.writeText(report);
+      return toast('已复制脱敏诊断报告');
+    }
+  }catch(_){}
+  toast('请从下方诊断框复制内容');
+});
+if($('devTabs')) $('devTabs').addEventListener('click', (e)=>{
+  const btn = e.target && e.target.closest ? e.target.closest('[data-devtab]') : null;
+  if(!btn) return;
+  devState.tab = btn.dataset.devtab || 'errors';
+  for(const el of $('devTabs').querySelectorAll('.dev-tab')){
+    el.classList.toggle('active', el === btn);
+  }
+  renderDevPanel();
+});
+try{
+  if(localStorage.getItem('wcs_dev_mode') === '1') setDevMode(true);
+}catch(_){}
 
 /* ---------- 启动 ---------- */
 async function loadPaths(){

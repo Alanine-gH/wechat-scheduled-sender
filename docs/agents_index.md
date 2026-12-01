@@ -60,6 +60,7 @@
 | `electron/main.js` | 主进程：安装目录重定向、拉起/回收 Python 边车、建窗口 |
 | `electron/preload.js` | 通过 contextBridge 把服务端口与 token 交给界面；暴露文件选择 |
 | `backend/server.py` | 本地 HTTP 服务（token 鉴权 + CORS） |
+| `backend/devdiag.py` | 开发者模式诊断流水与严格隐私脱敏（剥离账号/昵称/联系人/路径/Token/密钥） |
 | `backend/contacts.py` | 账号 / 群聊 / 好友 枚举 |
 | `backend/myhistory.py` | 我的群消息：按群自动识别本人昵称、UIA 八步截屏、本地库导出、控件树探测 |
 | `backend/sender.py` | 发送引擎（UIA 语义控件 + 截图 + 回读校验） |

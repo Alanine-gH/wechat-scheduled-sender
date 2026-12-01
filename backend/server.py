@@ -52,6 +52,7 @@ import autorun as autorun_mod  # noqa: E402
 import backup as backup_mod  # noqa: E402
 import campaign as campaign_mod  # noqa: E402
 import contacts as contacts_mod  # noqa: E402
+import devdiag as devdiag_mod  # noqa: E402
 import doctor as doctor_mod  # noqa: E402
 import failures as failures_mod  # noqa: E402
 import guard as guard_mod  # noqa: E402
@@ -436,6 +437,32 @@ class Runtime:
 
 
 RT = Runtime()
+DEV_DIAG = devdiag_mod.DevDiagnostics()
+
+
+def _dev_redact_kw() -> Dict[str, Any]:
+    secrets: List[str] = []
+    try:
+        with RT.lock:
+            for k in RT.slots:
+                if k:
+                    secrets.append(str(k))
+    except Exception:
+        pass
+    try:
+        for a in (contacts_mod.list_local_accounts() or []):
+            for f in ("account", "wxid", "nickname"):
+                v = a.get(f)
+                if v:
+                    secrets.append(str(v))
+    except Exception:
+        pass
+    return {
+        "extra_secrets": secrets,
+        "data_dir": DATA_DIR,
+        "root_dir": ROOT,
+        "token": AUTH_TOKEN,
+    }
 
 
 def _slot_progress() -> Dict[str, Any]:
@@ -1283,6 +1310,10 @@ def _run_plan(plan: dict, account: Optional[str] = None,
         _execute_plan(engine, plan)
     except Exception as exc:
         RT.log("ERROR", "执行异常: %s" % exc)
+        try:
+            DEV_DIAG.record_error("runner", str(exc), traceback.format_exc(), **_dev_redact_kw())
+        except Exception:
+            pass
         with RT.lock:
             st["last_error"] = str(exc)
     finally:
@@ -1408,6 +1439,24 @@ class Handler(BaseHTTPRequestHandler):
         self._send(204, b"", "text/plain; charset=utf-8")
 
     def _json(self, obj, code=200):
+        try:
+            raw_path = getattr(self, "path", "") or ""
+            if raw_path.startswith("/api/") and not raw_path.startswith("/api/dev/"):
+                t0 = getattr(self, "_req_t0", None)
+                ms = (time.perf_counter() - t0) * 1000.0 if t0 is not None else 0.0
+                err = ""
+                if code >= 400 and isinstance(obj, dict):
+                    err = str(obj.get("error") or obj.get("summary") or "")
+                DEV_DIAG.record_request(
+                    getattr(self, "command", "GET"),
+                    raw_path,
+                    code,
+                    ms,
+                    error=err,
+                    **_dev_redact_kw(),
+                )
+        except Exception:
+            pass
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
                    "application/json; charset=utf-8")
 
@@ -1428,6 +1477,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found", "text/plain; charset=utf-8")
 
     def do_GET(self):
+        self._req_t0 = time.perf_counter()
         u = urlparse(self.path)
         p, q = u.path, parse_qs(u.query)
         try:
@@ -1623,14 +1673,27 @@ class Handler(BaseHTTPRequestHandler):
                     "statuses": [{"key": k, "cn": leads_mod.STATUS_CN[k]}
                                  for k in leads_mod.STATUSES],
                 })
+            if p == "/api/dev/diagnostics":
+                return self._json(DEV_DIAG.snapshot(
+                    RT,
+                    app_version=APP_VERSION or "dev",
+                    python_version=sys.version.split()[0],
+                    **_dev_redact_kw(),
+                ))
             if p.startswith("/shots/"):
                 rel = os.path.normpath(p[len("/shots/"):]).replace("..", "")
                 return self._file(os.path.join(SHOT_DIR, rel), "image/png")
             return self._send(404, b"not found", "text/plain; charset=utf-8")
         except Exception as exc:
-            return self._json({"error": str(exc), "trace": traceback.format_exc()}, 500)
+            tb = traceback.format_exc()
+            try:
+                DEV_DIAG.record_error("GET " + p, str(exc), tb, **_dev_redact_kw())
+            except Exception:
+                pass
+            return self._json({"error": str(exc), "trace": tb}, 500)
 
     def do_POST(self):
+        self._req_t0 = time.perf_counter()
         p = urlparse(self.path).path
         body = self._read_json()
         try:
@@ -2299,9 +2362,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "stopped": bool(hit),
                                    "account": acc})
 
+            if p == "/api/dev/clear":
+                DEV_DIAG.clear()
+                return self._json({"ok": True})
+
             return self._send(404, b"not found", "text/plain; charset=utf-8")
         except Exception as exc:
-            return self._json({"error": str(exc), "trace": traceback.format_exc()}, 500)
+            tb = traceback.format_exc()
+            try:
+                DEV_DIAG.record_error("POST " + p, str(exc), tb, **_dev_redact_kw())
+            except Exception:
+                pass
+            return self._json({"error": str(exc), "trace": tb}, 500)
 
 
 def main(host="127.0.0.1", port=8791, token="", quiet=False, version=""):

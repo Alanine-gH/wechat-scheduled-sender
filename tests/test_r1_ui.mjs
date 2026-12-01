@@ -633,6 +633,8 @@ describe('onSelectionChange callback & dual-WeChat UI DOM anchors', () => {
     assert.ok(html.includes('id="selAllFriends"'), 'missing #selAllFriends');
     assert.ok(html.includes('id="mselTabs"'), 'missing #mselTabs');
     assert.ok(html.includes('data-kind="group"') && html.includes('data-kind="friend"'), 'missing group/friend tabs');
+    assert.ok(html.includes('id="devModeChk"') && html.includes('id="devPanel"'), 'missing Developer Mode controls');
+    assert.ok(html.includes('redactDevText'), 'missing redactDevText PII redactor');
   });
 
   it('supports selectAllFriends, kind filter tabs (group/friend/all), and distinct .tag.f / .chip.f styling', () => {

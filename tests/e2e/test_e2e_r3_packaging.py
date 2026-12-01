@@ -206,7 +206,7 @@ class TestR3Packaging(unittest.TestCase):
         "Set WCS_E2E_VERIFY_DIST=1 after M5 build to verify dist/ artifacts",
     )
     def test_r3_04_opt_in_dist_exe_and_unpacked_resources(self) -> None:
-        ver = os.environ.get("WCS_E2E_VERSION", "2.0.9").lstrip("vV")
+        ver = os.environ.get("WCS_E2E_VERSION", "2.1.0").lstrip("vV")
         exe_path = os.path.join(REPO_ROOT, "dist", f"WeChatSender-{ver}-x64.exe")
         self.assertTrue(os.path.isfile(exe_path), f"Missing built installer: {exe_path}")
         self.assertGreater(os.path.getsize(exe_path), 10 * 1024 * 1024)
@@ -224,7 +224,7 @@ class TestR3Packaging(unittest.TestCase):
         "Set WCS_E2E_VERIFY_RELEASE=1 after M5 release to verify GitHub Release asset",
     )
     def test_r3_05_opt_in_github_release_contains_exe_asset(self) -> None:
-        ver = os.environ.get("WCS_E2E_VERSION", "2.0.9").lstrip("vV")
+        ver = os.environ.get("WCS_E2E_VERSION", "2.1.0").lstrip("vV")
         tag = f"v{ver}"
         cp = subprocess.run(
             ["gh", "release", "view", tag, "--json", "tagName,assets"],
