@@ -895,6 +895,88 @@ class TestServerDualWeChatAndAutoRunRegressions(unittest.TestCase):
         self.assertEqual(c3, 200, r3)
         self.assertEqual(spawned, [None])  # 单账号任务走主槽位 account=None（而非残留的 [acc_a, acc_b]）
 
+    def test_start_empty_body_when_rt_plan_none_returns_400_not_500(self):
+        server_mod.RT.plan = None
+        c, r = self._req("POST", "/api/start", {})
+        self.assertEqual(c, 400, r)
+        self.assertFalse(r.get("ok"))
+        c_bad, r_bad = self._req("POST", "/api/start", {"plan": "not_a_dict"})
+        self.assertEqual(c_bad, 400, r_bad)
+        # 确保 Failed 请求未锁死占位集合且未提前向 /api/status 暴露空槽位
+        self.assertNotIn("", server_mod.RT._reserving)
+        self.assertNotIn("", server_mod.RT.slots)
+
+    def test_concurrent_start_same_account_atomic_409_and_rollback(self):
+        dispatched = []
+        probe_entered = threading.Event()
+        probe_release = threading.Event()
+        orig_live = server_mod._live_window_for
+
+        def slow_live(acc):
+            probe_entered.set()
+            probe_release.wait(timeout=4.0)
+            return orig_live(acc)
+
+        def fake_run(pl, account=None):
+            dispatched.append(account)
+
+        plan_a = {"assignments": [{"index": 1, "pairs": [{"target": "A好友1", "username": "wxid_fa1", "text": "并发测试"}]}]}
+        with mock.patch.object(server_mod, "_live_window_for", side_effect=slow_live), \
+                mock.patch.object(server_mod, "_run_plan", side_effect=fake_run):
+            results = {}
+
+            def worker(idx):
+                results[idx] = self._req("POST", "/api/start", {"account": self.acc_a, "plan": plan_a})
+
+            t1 = threading.Thread(target=worker, args=(1,))
+            t1.start()
+            self.assertTrue(probe_entered.wait(timeout=2.0))
+            # t1 仍在慢速 _live_window_for 探测期：同账号并发请求必须立刻被 409 拦下，且不向 /api/status 暴露假槽
+            self.assertNotIn(self.acc_a, server_mod.RT.slots)
+            c2, r2 = self._req("POST", "/api/start", {"account": self.acc_a, "plan": plan_a})
+            self.assertEqual(c2, 409, r2)
+            c_jobs, r_jobs = self._req("POST", "/api/start", {"jobs": [{"account": self.acc_a, "plan": plan_a}]})
+            self.assertEqual(c_jobs, 409, r_jobs)
+
+            probe_release.set()
+            t1.join(timeout=4.0)
+            self.assertEqual(results[1][0], 200, results[1])
+
+            for _ in range(30):
+                if dispatched and not server_mod.RT.running_of(self.acc_a) and self.acc_a not in server_mod.RT._reserving:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(dispatched, [self.acc_a])
+
+            # 预检失败（如联系人无效 400）必须完整释放占位，后续合法请求应正常 200
+            bad_plan = {"assignments": [{"index": 1, "pairs": [{"target": "不存在的幽灵", "username": "wxid_ghost", "text": "x"}]}]}
+            c_fail, _ = self._req("POST", "/api/start", {"account": self.acc_a, "plan": bad_plan})
+            self.assertEqual(c_fail, 400)
+            self.assertNotIn(self.acc_a, server_mod.RT._reserving)
+            c_retry, _ = self._req("POST", "/api/start", {"account": self.acc_a, "plan": plan_a})
+            self.assertEqual(c_retry, 200)
+            th = server_mod.RT.slot(self.acc_a).get("thread")
+            if th:
+                th.join(timeout=2.0)
+
+    def test_contacts_resolve_db_dir_passes_data_dir_for_manual_wechat_db_dir(self):
+        import settings as settings_mod
+        import userdata as userdata_mod
+        custom_wx = os.path.join(self.root, "custom_wx_root")
+        os.makedirs(os.path.join(custom_wx, "wxid_custom", "db_storage"), exist_ok=True)
+        old_cfg = userdata_mod._configured_root
+        try:
+            userdata_mod._configured_root = self.root
+            settings_mod.save(self.data_dir, {"wechat_db_dir": custom_wx})
+            wxdir_mod = contacts_mod.wxdir
+            wxdir_mod.clear_cache()
+            resolved = contacts_mod._resolve_db_dir()
+            self.assertEqual(os.path.abspath(resolved or ""), os.path.abspath(custom_wx))
+        finally:
+            userdata_mod._configured_root = old_cfg
+            settings_mod.save(self.data_dir, {"wechat_db_dir": ""})
+            contacts_mod.wxdir.clear_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

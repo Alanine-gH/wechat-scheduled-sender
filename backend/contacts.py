@@ -183,7 +183,9 @@ def _resolve_db_dir() -> Optional[str]:
     manual = ""
     try:
         import settings as _settings_mod       # 延迟导入，避免模块级循环依赖
-        manual = str(_settings_mod.get("wechat_db_dir") or "")
+        import userdata as _userdata_mod
+        data_dir = _userdata_mod.sub(_userdata_mod.DIR_DATA)
+        manual = str(_settings_mod.get(data_dir, "wechat_db_dir") or "")
     except Exception:
         manual = ""
     db_dir, _source = wxdir.resolve(manual)

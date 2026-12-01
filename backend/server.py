@@ -160,6 +160,8 @@ class Runtime:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.slots: Dict[str, Dict[str, Any]] = {}
+        self._reserving: Set[str] = set()
+        self._stop_reserved: Set[str] = set()
         self.plan = None
         self.logs: list = []
         # 执行线程绑定的槽位必须用 threading.local：HTTP 线程和多个
@@ -293,6 +295,48 @@ class Runtime:
             else:
                 self.slot("")["thread"] = t
 
+    def try_reserve(self, account: Optional[str]) -> bool:
+        """原子检查并占用启动锁（仅记入内部 _reserving 集合，不提前向 /api/status 暴露未启动槽位）。"""
+        key = (account or "").strip()
+        with self.lock:
+            st = self.slots.get(key)
+            if (st and st["running"]) or key in self._reserving:
+                return False
+            self._reserving.add(key)
+            self._stop_reserved.discard(key)
+            return True
+
+    def try_reserve_many(self, accounts: List[Optional[str]]) -> Optional[str]:
+        """全有或全无原子占用多个账号启动权；冲突返回首个冲突槽 key。"""
+        keys = [(acc or "").strip() for acc in accounts]
+        with self.lock:
+            for key in keys:
+                st = self.slots.get(key)
+                if (st and st["running"]) or key in self._reserving:
+                    return key
+            for key in keys:
+                self._reserving.add(key)
+                self._stop_reserved.discard(key)
+            return None
+
+    def release_reserve(self, account: Optional[str]) -> None:
+        key = (account or "").strip()
+        with self.lock:
+            self._reserving.discard(key)
+            self._stop_reserved.discard(key)
+
+    def finish_launch(self, account: Optional[str]) -> None:
+        """线程退出收尾（即使 _run_plan 被单测 mock，也清理本线程的占位与 running 状态）。"""
+        cur = threading.current_thread()
+        key = (account or "").strip()
+        with self.lock:
+            st = self.slots.get(key)
+            if st is not None and st.get("thread") is cur:
+                st["running"] = False
+                st["thread"] = None
+                self._reserving.discard(key)
+                self._stop_reserved.discard(key)
+
     def bind_thread(self, account: Optional[str]) -> Dict[str, Any]:
         """执行线程开头调用：把当前线程绑到某账号槽位。
 
@@ -300,19 +344,26 @@ class Runtime:
         会互相踩（A 的收尾把 B 的 running 关掉）。线程局部绑定后，
         RT.running = False 只影响自己。
         """
+        key = (account or "").strip()
         with self.lock:
+            stopped = key in self._stop_reserved
+            self._reserving.discard(key)
+            self._stop_reserved.discard(key)
             st = self.slot(account)
             self._tls.slot = st
-            st["running"] = True
+            st["running"] = not stopped
             st["started_at"] = time.time()
             return st
 
     def unbind_thread(self) -> None:
         st = getattr(self._tls, "slot", None)
         if st is not None:
+            key = st.get("account", "")
             with self.lock:
                 st["running"] = False
                 st["thread"] = None
+                self._reserving.discard(key)
+                self._stop_reserved.discard(key)
 
     def running_of(self, account: Optional[str]) -> bool:
         key = (account or "").strip()
@@ -329,12 +380,20 @@ class Runtime:
                     if s["running"]:
                         s["running"] = False
                         hit = True
+                for key in list(self._reserving):
+                    self._stop_reserved.add(key)
+                    hit = True
                 return hit
-            s = self.slots.get((account or "").strip())
+            key = (account or "").strip()
+            s = self.slots.get(key)
+            hit = False
             if s and s["running"]:
                 s["running"] = False
-                return True
-            return False
+                hit = True
+            if key in self._reserving:
+                self._stop_reserved.add(key)
+                hit = True
+            return hit
 
     def snapshot(self, account: Optional[str] = None) -> Dict[str, Any]:
         """/api/status 的 accounts 视图。account 给定则只看那一个。"""
@@ -734,37 +793,40 @@ def _retry_run() -> bool:
 
     started_any = False
     for acc, acc_events in by_acc.items():
-        if RT.running_of(acc):
+        if not RT.try_reserve(acc):
             RT.log("WARN", "补发[%s]：该账号已有任务在跑，跳过" % (acc or "默认"))
             continue
-        if _live_window_for(acc) is None:
-            RT.log("WARN", "补发[%s]：未找到微信窗口（可能未登录），跳过" % (acc or "默认"))
-            continue
-        by_name = {
-            e.get("target"): e.get("username") or ""
-            for e in acc_events if e.get("target")
-        }
-        plan = {
-            "mode": "campaign",
-            "events": acc_events,
-            "targets": sorted({e["target"] for e in acc_events if e.get("target")}),
-            "target_count": len({e["target"] for e in acc_events if e.get("target")}),
-            "total_messages": len(acc_events),
-            "main_count": sum(1 for e in acc_events if e["kind"] == "main"),
-            "hook_count": sum(1 for e in acc_events if e["kind"] == "hook"),
-            "username_of": by_name,
-            "retry": True,
-            "start_at": "补发",
-        }
-        if acc is None:
-            RT.plan = plan
-        RT.log("INFO", "开始补发%s %d 条失败记录"
-               % ("[%s]" % acc if acc else "", len(acc_events)))
-        th = threading.Thread(target=_run_plan, args=(plan, acc), daemon=True)
-        with RT.lock:
-            RT.slot(acc)["thread"] = th
-        th.start()
-        started_any = True
+        launched = False
+        try:
+            if _live_window_for(acc) is None:
+                RT.log("WARN", "补发[%s]：未找到微信窗口（可能未登录），跳过" % (acc or "默认"))
+                continue
+            by_name = {
+                e.get("target"): e.get("username") or ""
+                for e in acc_events if e.get("target")
+            }
+            plan = {
+                "mode": "campaign",
+                "events": acc_events,
+                "targets": sorted({e["target"] for e in acc_events if e.get("target")}),
+                "target_count": len({e["target"] for e in acc_events if e.get("target")}),
+                "total_messages": len(acc_events),
+                "main_count": sum(1 for e in acc_events if e["kind"] == "main"),
+                "hook_count": sum(1 for e in acc_events if e["kind"] == "hook"),
+                "username_of": by_name,
+                "retry": True,
+                "start_at": "补发",
+            }
+            if acc is None:
+                RT.plan = plan
+            RT.log("INFO", "开始补发%s %d 条失败记录"
+                   % ("[%s]" % acc if acc else "", len(acc_events)))
+            launched = _spawn_account_thread(plan, acc)
+            if launched:
+                started_any = True
+        finally:
+            if not launched:
+                RT.release_reserve(acc)
     return started_any
 
 
@@ -788,28 +850,51 @@ def _auto_run(task: dict, run_now: bool = False) -> bool:
             if not entries:
                 RT.log("WARN", "自动运行[%s]：目标名单为空，跳过" % (acc or "默认"))
                 continue
-            if RT.running_of(acc):
+            if not RT.try_reserve(acc):
                 RT.log("WARN", "自动运行[%s]：该账号已有任务在跑，跳过"
                        % (acc or "默认"))
                 continue
-            plan = _build_auto_plan(entries, acc, run_now=run_now)
-            if not plan:
-                continue
-            _spawn_plan(plan, acc)
-            started_any = True
+            launched = False
+            try:
+                plan = _build_auto_plan(entries, acc, run_now=run_now)
+                if not plan:
+                    continue
+                with RT.lock:
+                    if (acc or "").strip() in RT._stop_reserved:
+                        continue
+                _spawn_plan(plan, acc)
+                with RT.lock:
+                    s_cur = RT.slots.get((acc or "").strip())
+                    launched = bool(s_cur and s_cur.get("thread") is not None)
+                started_any = True
+            finally:
+                if not launched:
+                    RT.release_reserve(acc)
         return started_any
 
-    if RT.running:
-        return False
-    entries = [t for t in (task.get("targets") or []) if t.get("name")]
-    if not entries:
-        RT.log("WARN", "自动运行：目标名单为空，跳过")
-        return False
-    plan = _build_auto_plan(entries, None, run_now=run_now)
-    if not plan:
-        return False
-    _spawn_plan(plan, None)
-    return True
+    with RT.lock:
+        if RT.running or not RT.try_reserve(None):
+            return False
+    launched = False
+    try:
+        entries = [t for t in (task.get("targets") or []) if t.get("name")]
+        if not entries:
+            RT.log("WARN", "自动运行：目标名单为空，跳过")
+            return False
+        plan = _build_auto_plan(entries, None, run_now=run_now)
+        if not plan:
+            return False
+        with RT.lock:
+            if "" in RT._stop_reserved:
+                return False
+        _spawn_plan(plan, None)
+        with RT.lock:
+            s_cur = RT.slots.get("")
+            launched = bool(s_cur and s_cur.get("thread") is not None)
+        return True
+    finally:
+        if not launched:
+            RT.release_reserve(None)
 
 
 def _build_auto_plan(entries: List[Dict[str, Any]],
@@ -902,16 +987,36 @@ def _live_window_for(account: Optional[str]) -> Optional[int]:
     return None
 
 
+def _launch_plan(plan: dict, account: Optional[str] = None) -> None:
+    try:
+        _run_plan(plan, account)
+    finally:
+        RT.finish_launch(account)
+
+
+def _spawn_account_thread(plan: Dict[str, Any], account: Optional[str]) -> bool:
+    """在已持启动占位的前提下启动执行线程；若期间收到停止请求则放弃启动。"""
+    key = (account or "").strip()
+    th = threading.Thread(target=_launch_plan, args=(plan, account), daemon=True)
+    with RT.lock:
+        if key in RT._stop_reserved:
+            RT._reserving.discard(key)
+            RT._stop_reserved.discard(key)
+            return False
+        st = RT.slot(account)
+        st["running"] = True
+        st["started_at"] = time.time()
+        st["thread"] = th
+    th.start()
+    return True
+
+
 def _spawn_plan(plan: Dict[str, Any], account: Optional[str]) -> None:
     """起一个执行线程跑 plan（自动运行/补发共用）。"""
-    st = RT.slot(account)
     RT.log("INFO", "自动运行%s开始：%d 个事件，覆盖 %d 个目标"
            % ("[%s]" % account if account else "",
               plan["total_messages"], plan["target_count"]))
-    th = threading.Thread(target=_run_plan, args=(plan, account), daemon=True)
-    with RT.lock:
-        st["thread"] = th
-    th.start()
+    _spawn_account_thread(plan, account)
 
 
 AUTORUN = autorun_mod.AutoRunner(
@@ -1059,10 +1164,14 @@ def _start_jobs(jobs: List[Dict[str, Any]],
         return 400, {"ok": False, "error": "jobs 为空"}
 
     seen_accounts: Set[Optional[str]] = set()
+    parsed_jobs: List[Tuple[Optional[str], Dict[str, Any], bool]] = []
     for j in jobs:
         if not isinstance(j, dict):
             return 400, {"ok": False, "error": "jobs 元素必须是对象"}
-        plan = j.get("plan") or {}
+        raw_plan = j.get("plan")
+        if raw_plan is not None and not isinstance(raw_plan, dict):
+            return 400, {"ok": False, "error": "job 计划格式非法"}
+        plan = raw_plan or {}
         acc = (j.get("account") or plan.get("account") or "").strip() or None
         if acc in seen_accounts:
             return 409, {
@@ -1070,72 +1179,75 @@ def _start_jobs(jobs: List[Dict[str, Any]],
                 "error": "jobs 中包含重复账号：%s" % (acc or "默认"),
             }
         seen_accounts.add(acc)
-        if RT.running_of(acc):
-            return 409, {
-                "ok": False,
-                "error": ("账号 %s 的任务已在运行中" % acc)
-                if acc else "任务已在运行中",
-            }
         if not plan or not (plan.get("assignments") or plan.get("events")):
             return 400, {"ok": False,
                          "error": "job 计划为空（account=%s）" % (acc or "?")}
+        parsed_jobs.append((acc, plan, bool(j.get("check_live", False))))
 
-    prepared: List[Tuple[Optional[str], Dict[str, Any]]] = []
-    all_invalid: List[Dict[str, Any]] = []
-    for j in jobs:
-        plan = j.get("plan") or {}
-        acc = (j.get("account") or plan.get("account") or "").strip() or None
+    accounts_to_reserve = [acc for acc, _, _ in parsed_jobs]
+    conflict_key = RT.try_reserve_many(accounts_to_reserve)
+    if conflict_key is not None:
+        return 409, {
+            "ok": False,
+            "error": ("账号 %s 的任务已在运行中" % conflict_key)
+            if conflict_key else "任务已在运行中",
+        }
 
-        extracted = _extract_plan_targets(plan)
-        val = contacts_mod.validate_contacts(
-            acc,
-            extracted,
-            check_live_uia=bool(j.get("check_live", False)),
-        )
-        if val["invalid"] and not filter_invalid:
-            return 400, {
-                "ok": False,
-                "error": val["summary"] or ("账号 %s 存在不可定位的联系人"
-                                            % (acc or "?")),
-                "invalid": val["invalid"],
-            }
-        all_invalid.extend(val["invalid"])
-        if not val["valid"]:
-            return 400, {
-                "ok": False,
-                "error": "过滤无效联系人后没有可用目标：" + (val["summary"] or ""),
-                "invalid": val["invalid"],
-                "filtered_out": all_invalid,
-            }
-        pruned_plan, has_items = _prune_plan_targets(plan, val)
-        if not has_items:
-            return 400, {
-                "ok": False,
-                "error": "过滤无效联系人后计划为空",
-                "invalid": val["invalid"],
-                "filtered_out": all_invalid,
-            }
-        if _live_window_for(acc) is None:
-            return 400, {
-                "ok": False,
-                "error": "未找到%s的微信窗口，请先登录微信"
-                         % ("账号 %s " % acc if acc else "微信"),
-            }
-        prepared.append((acc, pruned_plan))
+    unreleased: Set[Optional[str]] = set(accounts_to_reserve)
+    try:
+        prepared: List[Tuple[Optional[str], Dict[str, Any]]] = []
+        all_invalid: List[Dict[str, Any]] = []
+        for acc, plan, check_live in parsed_jobs:
+            extracted = _extract_plan_targets(plan)
+            val = contacts_mod.validate_contacts(
+                acc,
+                extracted,
+                check_live_uia=check_live,
+            )
+            if val["invalid"] and not filter_invalid:
+                return 400, {
+                    "ok": False,
+                    "error": val["summary"] or ("账号 %s 存在不可定位的联系人"
+                                                % (acc or "?")),
+                    "invalid": val["invalid"],
+                }
+            all_invalid.extend(val["invalid"])
+            if not val["valid"]:
+                return 400, {
+                    "ok": False,
+                    "error": "过滤无效联系人后没有可用目标：" + (val["summary"] or ""),
+                    "invalid": val["invalid"],
+                    "filtered_out": all_invalid,
+                }
+            pruned_plan, has_items = _prune_plan_targets(plan, val)
+            if not has_items:
+                return 400, {
+                    "ok": False,
+                    "error": "过滤无效联系人后计划为空",
+                    "invalid": val["invalid"],
+                    "filtered_out": all_invalid,
+                }
+            if _live_window_for(acc) is None:
+                return 400, {
+                    "ok": False,
+                    "error": "未找到%s的微信窗口，请先登录微信"
+                             % ("账号 %s " % acc if acc else "微信"),
+                }
+            prepared.append((acc, pruned_plan))
 
-    started: List[Dict[str, Any]] = []
-    for acc, plan in prepared:
-        if acc is None:
-            RT.plan = plan
-        st = RT.slot(acc)
-        t = threading.Thread(target=_run_plan, args=(plan, acc), daemon=True)
-        with RT.lock:
-            st["thread"] = t
-        t.start()
-        started.append({"account": acc, "ok": True})
+        started: List[Dict[str, Any]] = []
+        for acc, plan in prepared:
+            if acc is None:
+                RT.plan = plan
+            unreleased.discard(acc)
+            ok_spawn = _spawn_account_thread(plan, acc)
+            started.append({"account": acc, "ok": ok_spawn})
 
-    return 200, {"ok": True, "started": started,
-                 "filtered_out": all_invalid}
+        return 200, {"ok": True, "started": started,
+                     "filtered_out": all_invalid}
+    finally:
+        for acc in unreleased:
+            RT.release_reserve(acc)
 
 
 def _run_plan(plan: dict, account: Optional[str] = None,
@@ -2109,66 +2221,73 @@ class Handler(BaseHTTPRequestHandler):
                     code, res = _start_jobs(
                         jobs, filter_invalid=bool(body.get("filter_invalid", False)))
                     return self._json(res, code)
-                plan = body.get("plan") or RT.plan
-                account = (body.get("account") or plan.get("account") or "").strip() or None
+                raw_plan = body.get("plan")
+                if raw_plan is not None and not isinstance(raw_plan, dict):
+                    return self._json({"ok": False, "error": "计划格式非法"}, 400)
+                plan = raw_plan or RT.plan
+                plan_acc = plan.get("account") if isinstance(plan, dict) else ""
+                account = (body.get("account") or plan_acc or "").strip() or None
                 # 409 只挡「同一个账号重复启动」；另一个账号可以同时跑
                 # （双微信并发是 v2.0.5 的核心需求）。
-                if RT.running_of(account):
+                # 必须在慢速预检（validate_contacts / _live_window_for PBKDF2）
+                # 之前原子占位，彻底消除并发 /api/start 的 TOCTOU 重入。
+                if not RT.try_reserve(account):
                     return self._json(
                         {"ok": False,
                          "error": ("账号 %s 的任务已在运行中" % account)
                          if account else "任务已在运行中"},
                         409)
-                if not plan or not (plan.get("assignments") or plan.get("events")):
-                    return self._json({"ok": False, "error": "计划为空"}, 400)
+                reserved = True
+                try:
+                    if not isinstance(plan, dict) or not (plan.get("assignments") or plan.get("events")):
+                        return self._json({"ok": False, "error": "计划为空"}, 400)
 
-                # 先做联系人可查性与存在性预检（在 find_wechat_window 之前，保证无窗口环境也能拦截）
-                extracted = _extract_plan_targets(plan)
+                    # 先做联系人可查性与存在性预检（在 find_wechat_window 之前，保证无窗口环境也能拦截）
+                    extracted = _extract_plan_targets(plan)
 
-                account = (body.get("account") or plan.get("account") or "").strip() or None
-                filter_invalid = bool(body.get("filter_invalid", False))
-                val = contacts_mod.validate_contacts(
-                    account,
-                    extracted,
-                    check_live_uia=bool(body.get("check_live", False)),
-                )
-                if val["invalid"] and not filter_invalid:
-                    return self._json({
-                        "ok": False,
-                        "error": val["summary"],
-                        "invalid": val["invalid"],
-                    }, 400)
-                if not val["valid"]:
-                    return self._json({
-                        "ok": False,
-                        "error": "过滤无效联系人后计划为空",
-                        "invalid": val["invalid"],
-                        "filtered_out": val["invalid"],
-                    }, 400)
+                    filter_invalid = bool(body.get("filter_invalid", False))
+                    val = contacts_mod.validate_contacts(
+                        account,
+                        extracted,
+                        check_live_uia=bool(body.get("check_live", False)),
+                    )
+                    if val["invalid"] and not filter_invalid:
+                        return self._json({
+                            "ok": False,
+                            "error": val["summary"],
+                            "invalid": val["invalid"],
+                        }, 400)
+                    if not val["valid"]:
+                        return self._json({
+                            "ok": False,
+                            "error": "过滤无效联系人后计划为空",
+                            "invalid": val["invalid"],
+                            "filtered_out": val["invalid"],
+                        }, 400)
 
-                plan, has_items = _prune_plan_targets(plan, val)
-                if not has_items:
-                    return self._json({
-                        "ok": False,
-                        "error": "过滤无效联系人后计划为空",
-                        "invalid": val["invalid"],
-                        "filtered_out": val["invalid"],
-                    }, 400)
+                    plan, has_items = _prune_plan_targets(plan, val)
+                    if not has_items:
+                        return self._json({
+                            "ok": False,
+                            "error": "过滤无效联系人后计划为空",
+                            "invalid": val["invalid"],
+                            "filtered_out": val["invalid"],
+                        }, 400)
 
-                live = _live_window_for(account)
-                if live is None:
-                    msg = ("未找到%s的微信窗口，请先登录微信"
-                           % ("账号 %s " % account if account else "微信"))
-                    return self._json({"ok": False, "error": msg}, 400)
-                RT.plan = plan
-                st = RT.slot(account)
-                t = threading.Thread(target=_run_plan, args=(plan, account),
-                                     daemon=True)
-                with RT.lock:
-                    st["thread"] = t
-                t.start()
-                return self._json({"ok": True, "account": account,
-                                   "filtered_out": val["invalid"]})
+                    live = _live_window_for(account)
+                    if live is None:
+                        msg = ("未找到%s的微信窗口，请先登录微信"
+                               % ("账号 %s " % account if account else "微信"))
+                        return self._json({"ok": False, "error": msg}, 400)
+                    RT.plan = plan
+                    reserved = False
+                    ok_spawn = _spawn_account_thread(plan, account)
+                    return self._json({"ok": True, "account": account,
+                                       "stopped_before_start": not ok_spawn,
+                                       "filtered_out": val["invalid"]})
+                finally:
+                    if reserved:
+                        RT.release_reserve(account)
 
             if p == "/api/stop":
                 # body.account 指定只停该账号；空 = 全部（全局急停）
