@@ -268,7 +268,7 @@
     const titleAttr = reason ? ' title="' + escapeHtml(reason) + '"' : '';
     const tag = kind === 'group'
       ? '<span class="tag g">群 ' + (x.member_count || 0) + '</span>'
-      : '<span class="tag">好友</span>';
+      : '<span class="tag f">私聊</span>';
     const dupTag = x.duplicate_name
       ? '<span class="subid">' + escapeHtml(x.username || '') + '</span>'
         + '<span class="tag dup-tag" title="存在重名联系人，将按 wxid 精确发送">重名</span>'
@@ -310,13 +310,16 @@
     const mSelectedEl = opts.mSelectedEl;
     const selAllBtn = opts.selAllBtn;
     const selAllGroupsBtn = opts.selAllGroupsBtn;
+    const selAllFriendsBtn = opts.selAllFriendsBtn;
     const selNoneBtn = opts.selNoneBtn;
+    const tabsEl = opts.tabsEl;
     const warnEl = opts.warnEl;
 
     let groups = [];
     let friends = [];
     let byKey = new Map();
     let friendLimit = FRIEND_PAGE_SIZE;
+    let kindFilter = 'all';
     let lastInvalid = [];
 
     let isPointerDown = false;
@@ -352,36 +355,71 @@
       return filterContacts(groups, friends, kw);
     }
 
+    function updateTabCounts(filtered) {
+      if (!tabsEl || typeof tabsEl.querySelectorAll !== 'function') return;
+      const gCnt = filtered.groups.length;
+      const fCnt = filtered.friends.length;
+      const counts = { all: gCnt + fCnt, group: gCnt, friend: fCnt };
+      const tabs = tabsEl.querySelectorAll('[data-kind]');
+      for (let i = 0; i < tabs.length; i++) {
+        const tb = tabs[i];
+        const k = tb.dataset ? tb.dataset.kind : (tb.getAttribute && tb.getAttribute('data-kind'));
+        const active = k === kindFilter;
+        if (tb.classList && typeof tb.classList.toggle === 'function') {
+          tb.classList.toggle('active', active);
+        }
+        if (typeof tb.setAttribute === 'function') {
+          tb.setAttribute('aria-selected', active ? 'true' : 'false');
+        }
+        const cntEl = typeof tb.querySelector === 'function' ? tb.querySelector('.cnt') : null;
+        if (cntEl && Object.prototype.hasOwnProperty.call(counts, k)) {
+          cntEl.textContent = String(counts[k]);
+        }
+      }
+    }
+
+    function setKindFilter(kind) {
+      kindFilter = (kind === 'group' || kind === 'friend') ? kind : 'all';
+      friendLimit = FRIEND_PAGE_SIZE;
+      renderList();
+    }
+
     function renderList() {
       if (!listEl) return;
       const filtered = getFiltered();
-      const gs = filtered.groups;
-      const allFs = filtered.friends;
+      updateTabCounts(filtered);
+      const gs = kindFilter === 'friend' ? [] : filtered.groups;
+      const allFs = kindFilter === 'group' ? [] : filtered.friends;
       const fs = allFs.slice(0, friendLimit);
       let html = '';
       if (gs.length) {
-        html += '<div class="msel-group">群聊 · ' + gs.length + '</div>';
+        html += '<div class="msel-group g">群聊 · ' + gs.length + '</div>';
         html += gs.map(function (g) { return itemHtml(g, 'group', selected); }).join('');
       }
       if (allFs.length) {
         const more = allFs.length - fs.length;
-        html += '<div class="msel-group">好友 · ' + allFs.length
+        html += '<div class="msel-group f">私聊（好友） · ' + allFs.length
           + (more > 0 ? ('（已显示前 ' + fs.length + ' 个）') : '') + '</div>';
         html += fs.map(function (f) { return itemHtml(f, 'friend', selected); }).join('');
         if (more > 0) {
           const step = Math.min(FRIEND_PAGE_SIZE, more);
-          html += '<button class="btn msel-more" type="button">显示更多好友（已显示 '
+          html += '<button class="btn msel-more" type="button">显示更多私聊好友（已显示 '
             + fs.length + ' / ' + allFs.length + '，点击加载 +' + step + '）</button>';
         }
       }
-      if (!html) html = '<div class="msel-empty">没有匹配项</div>';
+      if (!html) {
+        const emptyText = kindFilter === 'group'
+          ? '没有匹配的群聊'
+          : (kindFilter === 'friend' ? '没有匹配的私聊（好友）' : '没有匹配项');
+        html = '<div class="msel-empty">' + emptyText + '</div>';
+      }
       listEl.innerHTML = html;
     }
 
     function renderChips() {
       const arr = Array.from(selected.values());
       if (mSelectedEl) mSelectedEl.textContent = arr.length;
-      if (textEl) textEl.textContent = arr.length ? ('已选 ' + arr.length + ' 个目标') : '点击选择群聊或好友…';
+      if (textEl) textEl.textContent = arr.length ? ('已选 ' + arr.length + ' 个目标') : '点击选择群聊或私聊好友…';
       if (!chipsEl) return;
       if (!arr.length) {
         chipsEl.innerHTML = '';
@@ -391,7 +429,8 @@
       let html = shown.map(function (x) {
         const k = escapeHtml(keyOf(x));
         const dup = x.duplicate_name && x.username ? ' (' + escapeHtml(x.username) + ')' : '';
-        return '<span class="chip ' + (x.kind === 'group' ? 'g' : '') + '">'
+        const chipCls = x.kind === 'group' ? 'g' : 'f';
+        return '<span class="chip ' + chipCls + '">'
           + escapeHtml(x.name || x.username) + dup
           + ' <span class="x" data-key="' + k + '">×</span></span>';
       }).join('');
@@ -473,7 +512,9 @@
 
     function selectAll() {
       const filtered = getFiltered();
-      const pool = filtered.groups.concat(filtered.friends);
+      const pool = kindFilter === 'group'
+        ? filtered.groups
+        : (kindFilter === 'friend' ? filtered.friends : filtered.groups.concat(filtered.friends));
       const res = selectAllFindable(pool, selected);
       renderList();
       renderChips();
@@ -503,6 +544,24 @@
         toastFn('已全选 ' + res.added + ' 个可定位群聊（跳过 ' + res.skipped + ' 个不可定位群聊）');
       } else {
         toastFn('已全选 ' + res.added + ' 个可定位群聊');
+      }
+      return res;
+    }
+
+    function selectAllFriends() {
+      const filtered = getFiltered();
+      const pool = filtered.friends;
+      const res = selectAllFindable(pool, selected);
+      renderList();
+      renderChips();
+      clearWarn();
+      notifySelectionChange();
+      if (res.added === 0) {
+        toastFn('没有可定位的私聊（好友）可选');
+      } else if (res.skipped > 0) {
+        toastFn('已全选 ' + res.added + ' 个可定位私聊（跳过 ' + res.skipped + ' 个不可定位好友）');
+      } else {
+        toastFn('已全选 ' + res.added + ' 个可定位私聊（好友）');
       }
       return res;
     }
@@ -655,8 +714,22 @@
       if (selAllGroupsBtn && selAllGroupsBtn.addEventListener) {
         selAllGroupsBtn.addEventListener('click', selectAllGroups);
       }
+      if (selAllFriendsBtn && selAllFriendsBtn.addEventListener) {
+        selAllFriendsBtn.addEventListener('click', selectAllFriends);
+      }
       if (selNoneBtn && selNoneBtn.addEventListener) {
         selNoneBtn.addEventListener('click', clearAll);
+      }
+      if (tabsEl && tabsEl.addEventListener) {
+        tabsEl.addEventListener('click', function (e) {
+          const target = e && e.target;
+          const btn = target && typeof target.closest === 'function'
+            ? target.closest('[data-kind]')
+            : (target && target.dataset && target.dataset.kind ? target : null);
+          if (!btn) return;
+          const k = btn.dataset ? btn.dataset.kind : (btn.getAttribute && btn.getAttribute('data-kind'));
+          if (k) setKindFilter(k);
+        });
       }
 
       if (listEl && listEl.addEventListener) {
@@ -748,6 +821,9 @@
       renderChips: renderChips,
       selectAll: selectAll,
       selectAllGroups: selectAllGroups,
+      selectAllFriends: selectAllFriends,
+      setKindFilter: setKindFilter,
+      getKindFilter: function () { return kindFilter; },
       clearAll: clearAll,
       showWarn: showWarn,
       clearWarn: clearWarn,

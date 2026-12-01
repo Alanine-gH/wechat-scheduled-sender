@@ -630,5 +630,78 @@ describe('onSelectionChange callback & dual-WeChat UI DOM anchors', () => {
     assert.ok(html.includes('id="autoTargetSummary"'), 'missing #autoTargetSummary');
     assert.ok(html.includes('inst-switch-btn'), 'missing .inst-switch-btn');
     assert.ok(html.includes('inst-stop-btn'), 'missing .inst-stop-btn');
+    assert.ok(html.includes('id="selAllFriends"'), 'missing #selAllFriends');
+    assert.ok(html.includes('id="mselTabs"'), 'missing #mselTabs');
+    assert.ok(html.includes('data-kind="group"') && html.includes('data-kind="friend"'), 'missing group/friend tabs');
+  });
+
+  it('supports selectAllFriends, kind filter tabs (group/friend/all), and distinct .tag.f / .chip.f styling', () => {
+    const docTarget = makeEventTarget();
+    const doc = {
+      addEventListener: docTarget.addEventListener.bind(docTarget),
+      removeEventListener: docTarget.removeEventListener.bind(docTarget),
+      createElement: (tag) => makeElement(tag),
+    };
+    const listEl = makeElement('div', 'mselList');
+    const chipsEl = makeElement('div', 'chips');
+    const selAllBtn = makeElement('button', 'selAll');
+    const selAllGroupsBtn = makeElement('button', 'selAllGroups');
+    const selAllFriendsBtn = makeElement('button', 'selAllFriends');
+    const selNoneBtn = makeElement('button', 'selNone');
+    const searchEl = makeElement('input', 'mselSearch');
+    const tabAll = makeElement('button'); tabAll.dataset = { kind: 'all' }; tabAll.classList = makeClassList(['msel-tab', 'active']);
+    const tabGroup = makeElement('button'); tabGroup.dataset = { kind: 'group' }; tabGroup.classList = makeClassList(['msel-tab']);
+    const tabFriend = makeElement('button'); tabFriend.dataset = { kind: 'friend' }; tabFriend.classList = makeClassList(['msel-tab']);
+    const cntAll = makeElement('span'); const cntGroup = makeElement('span'); const cntFriend = makeElement('span');
+    tabAll.querySelector = () => cntAll;
+    tabGroup.querySelector = () => cntGroup;
+    tabFriend.querySelector = () => cntFriend;
+    const tabsEl = makeElement('div', 'mselTabs');
+    tabsEl.querySelectorAll = () => [tabAll, tabGroup, tabFriend];
+
+    const selected = new Map();
+    const ctrl = WcsMsel.createMselController({
+      listEl, chipsEl, searchEl, selAllBtn, selAllGroupsBtn, selAllFriendsBtn, selNoneBtn, tabsEl,
+      selected, toastFn: () => {}, doc
+    });
+    ctrl.setContacts(
+      [{ kind: 'group', username: 'g1@chatroom', name: '测试群1', member_count: 10, findable: true }],
+      [
+        { kind: 'friend', username: 'wxid_f1', name: '好友A', findable: true },
+        { kind: 'friend', username: 'wxid_f2', name: '不可定位好友', findable: false },
+        { kind: 'friend', username: 'wxid_f3', name: '好友B', findable: true },
+      ]
+    );
+
+    assert.equal(cntAll.textContent, '4');
+    assert.equal(cntGroup.textContent, '1');
+    assert.equal(cntFriend.textContent, '3');
+    assert.ok(listEl.innerHTML.includes('class="tag f">私聊</span>'));
+    assert.ok(listEl.innerHTML.includes('class="tag g">群 10</span>'));
+
+    // 全选私聊：仅选中 2 个可定位好友，不选群聊和不可定位好友
+    selAllFriendsBtn.dispatchEvent({ type: 'click', target: selAllFriendsBtn });
+    assert.deepEqual(Array.from(selected.keys()), ['friend::wxid_f1', 'friend::wxid_f3']);
+    assert.ok(chipsEl.innerHTML.includes('class="chip f"'));
+
+    // 切到「群聊」标签页：列表仅渲染群聊；再点「全选」应把群聊加选进来
+    ctrl.setKindFilter('group');
+    assert.equal(ctrl.getKindFilter(), 'group');
+    assert.ok(listEl.innerHTML.includes('测试群1'));
+    assert.ok(!listEl.innerHTML.includes('好友A'));
+    assert.ok(tabGroup.classList.contains('active'));
+    assert.ok(!tabAll.classList.contains('active'));
+
+    ctrl.clearAll();
+    selAllBtn.dispatchEvent({ type: 'click', target: selAllBtn });
+    assert.deepEqual(Array.from(selected.keys()), ['group::g1@chatroom']);
+
+    // 切到「私聊（好友）」标签页：列表仅渲染好友；再点「全选」仅选可定位好友
+    ctrl.setKindFilter('friend');
+    assert.ok(!listEl.innerHTML.includes('测试群1'));
+    assert.ok(listEl.innerHTML.includes('好友A'));
+    ctrl.clearAll();
+    selAllBtn.dispatchEvent({ type: 'click', target: selAllBtn });
+    assert.deepEqual(Array.from(selected.keys()), ['friend::wxid_f1', 'friend::wxid_f3']);
   });
 });

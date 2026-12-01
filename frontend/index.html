@@ -74,7 +74,17 @@
   .log-filter-btn.active{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:600}
   .lv-ACCT{color:#7dd3fc;font-weight:600}
   .msel-list{position:relative;max-height:290px;overflow:auto;padding:6px;user-select:none;-webkit-user-select:none}
+  .msel-tabs{display:flex;gap:4px;padding:6px 8px;border-bottom:1px solid var(--line);background:#fbfcfe}
+  .msel-tab{flex:1;display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:5px 8px;
+    border:1px solid transparent;border-radius:7px;background:transparent;font:inherit;font-size:12px;
+    color:var(--ink2);cursor:pointer;transition:background .16s,color .16s,border-color .16s}
+  .msel-tab:hover{background:#eef2f8;color:var(--ink)}
+  .msel-tab.active{background:#fff;border-color:var(--line);color:var(--blue);font-weight:600;
+    box-shadow:0 1px 2px rgba(16,24,40,.06)}
+  .msel-tab .cnt{font-size:11px;opacity:.75}
   .msel-group{font-size:11px;color:var(--ink2);padding:8px 8px 4px;font-weight:600;letter-spacing:.4px}
+  .msel-group.g{color:#1e40af}
+  .msel-group.f{color:#0f766e}
   .msel-item{display:flex;align-items:center;gap:9px;padding:8px 9px;border-radius:8px;cursor:pointer;
     transition:background .16s}
   .msel-item:hover{background:#f4f6fb}
@@ -88,6 +98,7 @@
   .msel-item .tag{font-size:10px;padding:1px 7px;border-radius:20px;border:1px solid var(--line);
     color:var(--ink2);background:#fafbfd;flex:none}
   .msel-item .tag.g{background:var(--blue-soft);border-color:#d8e3ff;color:#1e40af}
+  .msel-item .tag.f{background:#ecfdf5;border-color:#a7f3d0;color:#047857}
   .msel-item .tag.warn-tag{background:#fff4e5;border-color:#f0c78a;color:#9a5b13}
   .msel-item .tag.dup-tag{background:#f3e8ff;border-color:#d8b4fe;color:#6b21a8}
   .msel-marquee{position:absolute;border:1.5px solid var(--blue);background:rgba(37,99,235,.12);border-radius:4px;pointer-events:none;z-index:5}
@@ -110,6 +121,7 @@
   .chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:4px 9px;border-radius:20px;
     background:#f2f4f9;border:1px solid var(--line);color:var(--ink);animation:fade .3s var(--ease) both}
   .chip.g{background:var(--blue-soft);border-color:#d8e3ff}
+  .chip.f{background:#ecfdf5;border-color:#a7f3d0}
   .chip.more{background:#eef2f7;color:var(--ink2)}
   .chip .x{cursor:pointer;color:#8b93a7;font-weight:700;line-height:1}
   .chip .x:hover{color:var(--red)}
@@ -176,8 +188,14 @@
           <div class="msel-tools">
             <input class="msel-search" id="mselSearch" placeholder="搜索名称 / 备注 / wxid…" aria-label="搜索群聊或好友名称">
             <button class="btn" id="selAll" type="button">全选</button>
-            <button class="btn" id="selAllGroups" type="button">全选群</button>
+            <button class="btn" id="selAllGroups" type="button">全选群聊</button>
+            <button class="btn" id="selAllFriends" type="button">全选私聊</button>
             <button class="btn" id="selNone" type="button">清空</button>
+          </div>
+          <div class="msel-tabs" id="mselTabs" role="tablist" aria-label="群聊与私聊分类筛选">
+            <button class="msel-tab active" data-kind="all" type="button" role="tab" aria-selected="true">全部 <span class="cnt">0</span></button>
+            <button class="msel-tab" data-kind="group" type="button" role="tab" aria-selected="false">群聊 <span class="cnt">0</span></button>
+            <button class="msel-tab" data-kind="friend" type="button" role="tab" aria-selected="false">私聊（好友） <span class="cnt">0</span></button>
           </div>
           <div class="msel-hint">按住左键拖拽可框选 · Ctrl 反向切换 · 不可定位联系人已自动跳过</div>
           <div class="msel-list" id="mselList"><div class="msel-empty">读取中…</div></div>
@@ -747,7 +765,9 @@ const mselCtrl = WcsMsel.createMselController({
   mSelectedEl: $('mSelected'),
   selAllBtn: $('selAll'),
   selAllGroupsBtn: $('selAllGroups'),
+  selAllFriendsBtn: $('selAllFriends'),
   selNoneBtn: $('selNone'),
+  tabsEl: $('mselTabs'),
   warnEl: $('selWarn'),
   selected: state.selected,
   toastFn: toast,
