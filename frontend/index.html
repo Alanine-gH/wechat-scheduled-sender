@@ -40,23 +40,39 @@
   .msel-tools .btn{padding:6px 10px;font-size:12px;white-space:nowrap}
   .msel-search{flex:1;padding:7px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;outline:none;min-width:120px}
   .msel-hint{padding:5px 10px;font-size:11px;color:var(--ink2);background:#f8f9fc;border-bottom:1px solid var(--line)}
-  .inst-panel{border:1px solid var(--line);border-radius:10px;background:#fbfcfe;overflow:hidden;
+  .inst-panel{border:1px solid var(--line);border-radius:10px;background:#fbfcfe;overflow:hidden;margin-top:10px;
     animation:rise .28s ease both}
-  .inst-title{font-size:11px;font-weight:600;color:var(--ink2);padding:7px 10px;letter-spacing:.4px;
+  .inst-title{display:flex;align-items:center;justify-content:space-between;gap:8px;
+    font-size:11px;font-weight:600;color:var(--ink2);padding:7px 10px;letter-spacing:.4px;
     border-bottom:1px solid var(--line);background:#f6f8fc}
+  .inst-title small{font-weight:400;color:#8b93a7}
   .inst-list{padding:5px}
-  .inst-row{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;font-size:12px;
+  .inst-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:7px 8px;border-radius:8px;font-size:12px;
     animation:rise .26s ease both;transition:background .16s}
   .inst-row:hover{background:#f4f6fb}
+  .inst-row.active-acct{background:#eef3ff}
+  .inst-dual-chk{width:14px;height:14px;accent-color:var(--blue);cursor:pointer;flex:none;margin:0}
   .inst-dot{width:8px;height:8px;border-radius:50%;background:#22c55e;flex:none;
     box-shadow:0 0 0 3px rgba(34,197,94,.14)}
   .inst-dot.busy{background:#f59e0b;box-shadow:0 0 0 3px rgba(245,158,11,.16)}
-  .inst-name{font-weight:600;color:var(--ink);flex:1;min-width:0;overflow:hidden;
+  .inst-name{font-weight:600;color:var(--ink);flex:1;min-width:90px;overflow:hidden;
     text-overflow:ellipsis;white-space:nowrap}
   .inst-tag{font-size:10px;padding:2px 7px;border-radius:99px;border:1px solid var(--line);
     background:#fff;color:var(--ink2);white-space:nowrap}
   .inst-tag.ok{border-color:#bbf7d0;background:#f0fdf4;color:#15803d}
   .inst-tag.warn{border-color:#fde68a;background:#fffbeb;color:#b45309}
+  .inst-tag.blue{border-color:#bfdbfe;background:#eff6ff;color:#1d4ed8}
+  .btn.btn-xs{padding:3px 8px;font-size:11px;border-radius:7px;line-height:1.4}
+  .acct-progress{margin-top:10px;display:flex;flex-direction:column;gap:6px}
+  .acct-prog-row{border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:#fbfcfe;font-size:12px}
+  .acct-prog-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .acct-prog-name{font-weight:600;color:var(--ink);flex:1;min-width:100px}
+  .acct-prog-bar{height:4px;background:#eceff5;border-radius:4px;overflow:hidden;margin-top:6px}
+  .acct-prog-bar>i{display:block;height:100%;width:0;background:var(--blue);border-radius:4px;transition:width .35s var(--ease)}
+  .log-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px}
+  .log-filter-btn{padding:4px 10px;font-size:11px;border-radius:99px}
+  .log-filter-btn.active{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:600}
+  .lv-ACCT{color:#7dd3fc;font-weight:600}
   .msel-list{position:relative;max-height:290px;overflow:auto;padding:6px;user-select:none;-webkit-user-select:none}
   .msel-group{font-size:11px;color:var(--ink2);padding:8px 8px 4px;font-weight:600;letter-spacing:.4px}
   .msel-item{display:flex;align-items:center;gap:9px;padding:8px 9px;border-radius:8px;cursor:pointer;
@@ -146,7 +162,7 @@
       <div class="warn" id="accWarn" style="display:none"></div>
 
       <div id="instPanel" class="inst-panel" style="display:none">
-        <div class="inst-title">在线微信实例</div>
+        <div class="inst-title" id="instTitle">在线微信实例</div>
         <div id="instList" class="inst-list"></div>
       </div>
 
@@ -339,9 +355,12 @@
       <p class="hint">开始前请确认微信已登录且窗口可恢复</p>
       <div class="row">
         <button class="btn primary" id="startBtn" type="button">开始发送</button>
+        <button class="btn primary" id="startDualBtn" type="button">全部在线微信同时发送</button>
+        <button class="btn danger" id="stopCurBtn" type="button" disabled style="display:none">停止当前号</button>
         <button class="btn danger" id="stopBtn" type="button" disabled>停止</button>
         <span class="pill"><span class="dot" id="runDot"></span><span id="runText">未运行</span></span>
       </div>
+      <div class="note" id="dualSummary" style="display:none"></div>
       <div class="bar"><i id="bar"></i></div>
       <div class="metrics" style="margin-top:12px">
         <div class="metric"><div class="k">当前轮</div><div class="v" id="pRound">0/0</div></div>
@@ -349,6 +368,7 @@
         <div class="metric"><div class="k">失败</div><div class="v bad" id="pFail">0</div></div>
         <div class="metric"><div class="k">总数</div><div class="v" id="pTotal">0</div></div>
       </div>
+      <div id="acctProgressBox" class="acct-progress" style="display:none"></div>
       <div class="warn" id="wxWarn" style="display:none">未检测到微信窗口，请先启动并登录微信。</div>
 
       <div class="row" style="margin-top:12px">
@@ -414,6 +434,7 @@
       <div class="row" style="margin-bottom:12px">
         <button class="btn primary" id="openSettings" type="button">打开设置页</button>
         <button class="btn" id="saveAutoTargets" type="button">把当前选择存为自动任务</button>
+        <button class="btn" id="saveDualAutoBtn" type="button">保存双账号自动任务</button>
         <button class="btn" id="autoRunNow" type="button">立刻跑一轮</button>
         <button class="btn" id="cleanupNow" type="button">清理截图与日志</button>
       </div>
@@ -603,6 +624,7 @@
     <section class="card rise full" style="animation-delay:.28s">
       <h2>运行日志</h2>
       <p class="hint" id="shotHint">截图保存在 shots/&lt;日期&gt;/ 目录下</p>
+      <div class="log-bar" id="logFilterBar" style="display:none"></div>
       <div class="logs" id="logs"><div class="l"><span class="t">等待开始…</span></div></div>
     </section>
 
@@ -619,8 +641,98 @@
 // 以及设置面板渲染（settingsField / renderSettings / collectSettings）
 // 都来自 common.js —— 主界面与设置页共用同一份，避免两处漂移。
 
-let state = { groups: [], friends: [], selected: new Map(), plan: null, polling: null,
-  mediaSource: 'none', mediaPaths: [] };
+let state = {
+  groups: [],
+  friends: [],
+  selected: new Map(),
+  accountTargets: {},
+  accountPlans: {},
+  dualEnabled: {},
+  accountsMeta: [],
+  instances: [],
+  lastStatus: null,
+  currentAccount: '',
+  startingSingle: false,
+  startingDual: false,
+  logFilter: 'all',
+  lastSavedAutoAccounts: null,
+  plan: null,
+  polling: null,
+  mediaSource: 'none',
+  mediaPaths: []
+};
+let contactsReqGen = 0;
+
+function acctLabel(acc){
+  if(!acc) return '系统';
+  const inst = (state.instances||[]).find(i => i.account === acc);
+  if(inst && (inst.nickname || inst.wxid)) return inst.nickname || inst.wxid;
+  const meta = (state.accountsMeta||[]).find(a => a.account === acc);
+  if(meta && (meta.nickname || meta.wxid)) return meta.nickname || meta.wxid;
+  return acc;
+}
+
+function getBoundInstances(){
+  const seen = new Set();
+  const out = [];
+  for(const it of (state.instances||[])){
+    const acc = it && it.account ? String(it.account) : '';
+    if(!acc || it.bound === false) continue;
+    if(seen.has(acc)) continue;
+    seen.add(acc);
+    out.push(it);
+  }
+  return out;
+}
+
+function getTargetsForAccount(acc){
+  const curAcct = $('accountSel') ? $('accountSel').value : '';
+  if(acc && acc === curAcct){
+    return Array.from(state.selected.values());
+  }
+  return (acc && Array.isArray(state.accountTargets[acc])) ? state.accountTargets[acc] : [];
+}
+
+function saveAccountState(acct){
+  if(!acct) return;
+  state.accountTargets[acct] = Array.from(state.selected.values()).map(x => Object.assign({}, x));
+  if(state.plan) state.accountPlans[acct] = state.plan;
+  else delete state.accountPlans[acct];
+}
+
+function restoreAccountState(acct){
+  state.selected.clear();
+  const saved = (acct && Array.isArray(state.accountTargets[acct])) ? state.accountTargets[acct] : [];
+  for(const item of saved){
+    if(item) state.selected.set(WcsMsel.keyOf(item), item);
+  }
+  state.plan = (acct && state.accountPlans[acct]) ? state.accountPlans[acct] : null;
+}
+
+function getDualReadyAccounts(){
+  return getBoundInstances()
+    .filter(it => state.dualEnabled[it.account] !== false)
+    .map(it => it.account);
+}
+
+function updateDualControls(){
+  const bound = getBoundInstances();
+  const checked = bound.filter(it => state.dualEnabled[it.account] !== false);
+  const sumEl = $('dualSummary');
+  if(sumEl){
+    if(bound.length >= 2){
+      const parts = checked.map(it => `${acctLabel(it.account)}(${getTargetsForAccount(it.account).length}个目标)`);
+      sumEl.style.display = 'block';
+      sumEl.textContent = checked.length >= 2
+        ? `双开并发就绪：${parts.join(' · ')}`
+        : '请在上方「在线微信实例」中勾选至少 2 个账号参与同时发送';
+    }else{
+      sumEl.style.display = 'none';
+      sumEl.textContent = '';
+    }
+  }
+  syncRunButtons();
+}
 
 const mselCtrl = WcsMsel.createMselController({
   rootEl: $('msel'),
@@ -639,7 +751,13 @@ const mselCtrl = WcsMsel.createMselController({
   warnEl: $('selWarn'),
   selected: state.selected,
   toastFn: toast,
-  getAccountFn: () => ($('accountSel') ? $('accountSel').value : '')
+  getAccountFn: () => ($('accountSel') ? $('accountSel').value : ''),
+  onSelectionChange: () => {
+    const cur = $('accountSel') ? $('accountSel').value : '';
+    if(cur) saveAccountState(cur);
+    renderInstances(state.instances, state.lastStatus && state.lastStatus.accounts);
+    updateDualControls();
+  }
 });
 
 function keyOf(x){ return WcsMsel.keyOf(x); }
@@ -652,6 +770,7 @@ async function loadAccounts(){
   sel.innerHTML = '<option value="">读取中…</option>';
   try{
     const { accounts } = await api('/api/accounts');
+    state.accountsMeta = Array.isArray(accounts) ? accounts.slice() : [];
     if(!accounts || !accounts.length){
       sel.innerHTML = '<option value="">未发现账号</option>';
       toast('未发现微信账号数据目录');
@@ -663,6 +782,7 @@ async function loadAccounts(){
     }).join('');
     const cur = accounts.find(a=>a.is_current) || accounts[0];
     sel.value = cur.account;
+    state.currentAccount = cur.account;
     await loadContacts(cur.account);
   }catch(e){
     sel.innerHTML = '<option value="">读取失败</option>';
@@ -672,11 +792,27 @@ async function loadAccounts(){
 
 /* ---------- 联系人 ---------- */
 async function loadContacts(account){
+  const reqGen = ++contactsReqGen;
   $('mselList').innerHTML = '<div class="msel-empty">读取中…</div>';
   try{
     const d = await api('/api/contacts?account='+encodeURIComponent(account||''));
+    const curSel = $('accountSel') ? $('accountSel').value : '';
+    if(reqGen !== contactsReqGen || curSel !== (account||'')){
+      return;
+    }
     state.groups = d.groups || [];
     state.friends = d.friends || [];
+    // 用最新联系人数据刷新已恢复的选中对象（确保 findable / duplicate_name 等字段最新）
+    const freshByKey = new Map();
+    for(const g of state.groups) freshByKey.set(WcsMsel.keyOf(g), g);
+    for(const f of state.friends) freshByKey.set(WcsMsel.keyOf(f), f);
+    if(state.selected.size > 0){
+      for(const k of Array.from(state.selected.keys())){
+        if(freshByKey.has(k)) state.selected.set(k, freshByKey.get(k));
+        else state.selected.delete(k);
+      }
+      saveAccountState(account);
+    }
     // 账号一致性提示：读某账号 DB ≠ 能给它发消息（发送只能操作当前登录窗口）
     const w = $('accWarn');
     if(d.is_current_login){
@@ -690,10 +826,34 @@ async function loadContacts(account){
       group_count: d.group_count,
       friend_count: d.friend_count
     });
+    renderInstances(state.instances, state.lastStatus && state.lastStatus.accounts);
+    updateDualControls();
   }catch(e){
+    const curSel = $('accountSel') ? $('accountSel').value : '';
+    if(reqGen !== contactsReqGen || curSel !== (account||'')){
+      return;
+    }
     $('mselList').innerHTML = '<div class="msel-empty">读取失败：'+escapeHtml(e.message)+'</div>';
     toast('读取联系人失败：'+e.message);
   }
+}
+
+async function switchAccount(nextAcct){
+  const prevAcct = state.currentAccount;
+  if(prevAcct && prevAcct !== nextAcct){
+    saveAccountState(prevAcct);
+  }
+  state.currentAccount = nextAcct || '';
+  if($('accountSel') && $('accountSel').value !== state.currentAccount){
+    $('accountSel').value = state.currentAccount;
+  }
+  restoreAccountState(state.currentAccount);
+  mselCtrl.clearWarn();
+  mselCtrl.renderList();
+  mselCtrl.renderChips();
+  renderInstances(state.instances, state.lastStatus && state.lastStatus.accounts);
+  updateDualControls();
+  await loadContacts(state.currentAccount);
 }
 
 /* ---------- 消息池 ---------- */
@@ -1486,9 +1646,24 @@ async function loadAuto(){
   try{
     const a = await api('/api/auto');
     const on = a.enabled ? '已启用' : '未启用';
-    const names = (a.targets||[]).map(t=>t.name).join('、') || '（还没保存）';
+    const dualList = (Array.isArray(a.accounts) && a.accounts.length)
+      ? a.accounts
+      : (Array.isArray(state.lastSavedAutoAccounts) && state.lastSavedAutoAccounts.length && (a.targets||[]).length
+          ? state.lastSavedAutoAccounts : null);
+    let summaryHtml = '';
+    if(dualList){
+      const parts = dualList.map(g=>{
+        const lbl = acctLabel(g.account);
+        const tNames = (g.targets||[]).map(t=>t.name).join('、') || '无';
+        return `${escapeHtml(lbl)}(${(g.targets||[]).length}个: ${escapeHtml(tNames)})`;
+      });
+      summaryHtml = `<span id="autoTargetSummary">双账号任务（${dualList.length} 账号，共 ${(a.targets||[]).length} 个目标）：${parts.join(' ｜ ')}</span>`;
+    }else{
+      const names = (a.targets||[]).map(t=>t.name).join('、') || '（还没保存）';
+      summaryHtml = `<span id="autoTargetSummary">目标 ${(a.targets||[]).length} 个：${escapeHtml(names)}</span>`;
+    }
     $('autoBox').innerHTML =
-      `<b>自动运行：${on}</b>　目标 ${a.targets.length} 个：${escapeHtml(names)}<br>`
+      `<b>自动运行：${on}</b>　${summaryHtml}<br>`
       + `触发时间 ${escapeHtml(a.start_at||'')}　补跑宽限 ${a.grace_minutes ?? '–'} 分钟　`
       + `上次执行 ${a.last_run_day ? escapeHtml(a.last_run_day) : '（无）'}<br>`
       + `当前判断：${escapeHtml(a.reason||'')}`
@@ -1496,12 +1671,53 @@ async function loadAuto(){
   }catch(e){ $('autoBox').textContent = '读取自动运行状态失败：' + e.message; }
 }
 
-async function saveAutoTargets(){
-  const account = $('accountSel').value;
+async function saveAutoTargets(forceDual){
+  const curAccount = $('accountSel').value;
+  if(curAccount) saveAccountState(curAccount);
   try{
+    const bound = getBoundInstances().filter(it => state.dualEnabled[it.account] !== false);
+    const dualCandidates = bound
+      .map(it => ({ account: it.account, items: getTargetsForAccount(it.account) }))
+      .filter(x => x.items.length > 0);
+
+    if(forceDual || dualCandidates.length >= 2){
+      if(bound.length < 2){
+        return toast('当前在线且勾选参与双开的已绑定微信不足 2 个，无法保存双账号自动任务');
+      }
+      if(dualCandidates.length < 2){
+        const missing = bound
+          .filter(it => !getTargetsForAccount(it.account).length)
+          .map(it => acctLabel(it.account));
+        return toast('请先为以下账号选择目标：' + missing.join('、'));
+      }
+      const accountsPayload = [];
+      let totalSaved = 0;
+      for(const cand of dualCandidates){
+        const pre = await WcsMsel.preflightValidateTargets({
+          selected: cand.items,
+          account: cand.account,
+          apiFn: api
+        });
+        if(!pre.ok){
+          if(cand.account === curAccount) mselCtrl.showWarn(pre.invalid, pre.error);
+          return toast(`[${acctLabel(cand.account)}] ${pre.error}`);
+        }
+        accountsPayload.push({ account: cand.account, targets: pre.validTargets });
+        totalSaved += pre.validTargets.length;
+      }
+      mselCtrl.clearWarn();
+      await api('/api/auto/targets', {method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({dual_mode: true, accounts: accountsPayload})});
+      state.lastSavedAutoAccounts = accountsPayload;
+      toast(`已保存 ${accountsPayload.length} 个账号的自动任务（共 ${totalSaved} 个目标）`);
+      await loadAuto();
+      return;
+    }
+
     const pre = await WcsMsel.preflightValidateTargets({
       selected: state.selected,
-      account: account,
+      account: curAccount,
       apiFn: api
     });
     if(!pre.ok){
@@ -1512,7 +1728,8 @@ async function saveAutoTargets(){
     mselCtrl.clearWarn();
     const r = await api('/api/auto/targets', {method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({account, targets: pre.validTargets})});
+      body: JSON.stringify({account: curAccount, targets: pre.validTargets})});
+    state.lastSavedAutoAccounts = null;
     toast(`已保存 ${r.saved} 个目标为自动任务`);
     await loadAuto();
   }catch(e){
@@ -1779,6 +1996,50 @@ function testNotification(){
 }
 
 /* ---------- 生成计划 ---------- */
+function buildPlanPayload(account, targets){
+  const body = {
+    targets: targets,
+    rounds: +$('rounds').value, per_round: +$('perRound').value,
+    interval_min: +$('iMin').value, interval_max: +$('iMax').value,
+    account: account,
+    media: mediaSpec()
+  };
+  // 启用编排时带上调度参数，后端走「绝对时间 + 双波次」模式
+  if($('useCampaign').checked){
+    body.campaign = true;
+    body.start_at = $('startAt').value || '20:00';
+    body.hook_delay_min = +$('hookDelay').value || 0;
+    body.weekly_cap = +$('weeklyCap').value || 0;
+    body.hook_days = [...document.querySelectorAll('#hookDays input[data-day]')]
+      .filter(x=>x.checked).map(x=>x.dataset.day);
+  }
+  return body;
+}
+
+function finalizePlanTargets(plan, tlist){
+  plan.target_entries = tlist;
+  const byName = {};
+  const dupNames = new Set();
+  tlist.forEach(t=>{
+    if(Object.prototype.hasOwnProperty.call(byName, t.name)) dupNames.add(t.name);
+    else byName[t.name] = t.username;
+  });
+
+  if(plan.mode === 'campaign'){
+    // 编排模式：事件表已由后端按条目绑定 username，这里仅补充无重名冲突的 username_of 兼容字段
+    plan.username_of = Object.assign({}, plan.username_of || {}, byName);
+  }else{
+    // 老模式：保留后端已绑定的 per-pair username（避免重名覆盖），仅对缺失项按非重名兜底
+    plan.assignments = (plan.assignments||[]).map(a=>({...a,
+      pairs: a.pairs.map(pr=>{
+        if(pr.username) return pr;
+        const fallback = (!dupNames.has(pr.target) && byName[pr.target]) ? byName[pr.target] : '';
+        return Object.assign({}, pr, { username: fallback || '' });
+      })}));
+  }
+  return plan;
+}
+
 async function genPlan(opts){
   const silent = !!(opts && opts.silent);   // start() 里重建时不要弹「计划已生成」
   const account = $('accountSel').value;
@@ -1808,27 +2069,13 @@ async function genPlan(opts){
     return null;
   }
 
-  const body = {
-    targets: targets,
-    rounds: +$('rounds').value, per_round: +$('perRound').value,
-    interval_min: +$('iMin').value, interval_max: +$('iMax').value,
-    account: account,
-    media: mediaSpec()
-  };
-  // 启用编排时带上调度参数，后端走「绝对时间 + 双波次」模式
-  if($('useCampaign').checked){
-    body.campaign = true;
-    body.start_at = $('startAt').value || '20:00';
-    body.hook_delay_min = +$('hookDelay').value || 0;
-    body.weekly_cap = +$('weeklyCap').value || 0;
-    body.hook_days = [...document.querySelectorAll('#hookDays input[data-day]')]
-      .filter(x=>x.checked).map(x=>x.dataset.day);
-  }
+  const body = buildPlanPayload(account, targets);
   try{
     const r = await api('/api/plan', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify(body)});
     state.plan = r.plan;
     state.plan._targets = targets;
+    if(account) state.accountPlans[account] = state.plan;
     const p = r.plan;
     // 合规警告：后端在生成计划时已校验，这里把结果告诉用户
     const g = p.guard;
@@ -1899,66 +2146,171 @@ async function genPlan(opts){
 }
 
 /* ---------- 执行 ---------- */
+function syncRunButtons(){
+  const s = state.lastStatus || {};
+  const accts = s.accounts || {};
+  const hasAccts = Object.keys(accts).length > 0;
+  const curAcct = $('accountSel') ? $('accountSel').value : '';
+  const curRunning = hasAccts
+    ? Boolean(curAcct && accts[curAcct] && accts[curAcct].running)
+    : Boolean(s.running);
+  $('stopBtn').disabled = !s.running;
+  $('startBtn').disabled = curRunning || state.startingSingle;
+  const stopCur = $('stopCurBtn');
+  if(stopCur){
+    stopCur.style.display = (s.running && curAcct) ? '' : 'none';
+    stopCur.disabled = !curRunning;
+  }
+  const dualBtn = $('startDualBtn');
+  if(dualBtn){
+    const dualAccts = getDualReadyAccounts();
+    const allDualRunning = dualAccts.length >= 2 && dualAccts.every(a => accts[a] && accts[a].running);
+    dualBtn.disabled = state.startingDual || allDualRunning;
+  }
+}
+
 async function start(){
   // 开始前**必须用当前内容重建计划**。
   // state.plan 可能是几分钟前点的预览 —— 甚至是消息池还空着的时候点的，
   // 那时后端会给每个 pair 补空 text（「只发素材」模式）。之后再补文字、点保存，
   // 计划却没重新生成，于是「设置了先发文字，结果只发了素材」，重试也一样。
+  state.startingSingle = true;
   $('startBtn').disabled = true;
   try{
-    await genPlan({silent:true});
-  }catch(e){
-    $('startBtn').disabled = false;
-    return toast('生成计划失败：' + e.message);
-  }
-  if(!state.plan){ $('startBtn').disabled = false; return; }
-  if(state.plan.blocked_reason){
-    $('startBtn').disabled = false;
-    return toast('现在不能发：' + state.plan.blocked_reason);
-  }
+    try{
+      await genPlan({silent:true});
+    }catch(e){
+      return toast('生成计划失败：' + e.message);
+    }
+    if(!state.plan) return;
+    if(state.plan.blocked_reason){
+      return toast('现在不能发：' + state.plan.blocked_reason);
+    }
 
-  const tlist = state.plan._targets || [...state.selected.values()]
-    .map(x=>({name:x.name, username:x.username, kind:x.kind}));
-  if(!tlist.length){ $('startBtn').disabled = false; return toast('请先选择目标'); }
+    const tlist = state.plan._targets || [...state.selected.values()]
+      .map(x=>({name:x.name, username:x.username, kind:x.kind}));
+    if(!tlist.length) return toast('请先选择目标');
 
-  state.plan.target_entries = tlist;
-  const byName = {};
-  const dupNames = new Set();
-  tlist.forEach(t=>{
-    if(Object.prototype.hasOwnProperty.call(byName, t.name)) dupNames.add(t.name);
-    else byName[t.name] = t.username;
-  });
+    finalizePlanTargets(state.plan, tlist);
 
-  if(state.plan.mode === 'campaign'){
-    // 编排模式：事件表已由后端按条目绑定 username，这里仅补充无重名冲突的 username_of 兼容字段
-    state.plan.username_of = Object.assign({}, state.plan.username_of || {}, byName);
-  }else{
-    // 老模式：保留后端已绑定的 per-pair username（避免重名覆盖），仅对缺失项兜底
-    state.plan.assignments = (state.plan.assignments||[]).map(a=>({...a,
-      pairs: a.pairs.map((pr,i)=>{
-        if(pr.username) return pr;
-        const fallback = (!dupNames.has(pr.target) && byName[pr.target]) ? byName[pr.target] : (tlist[i % tlist.length]||{}).username;
-        return Object.assign({}, pr, { username: fallback || '' });
-      })}));
-  }
-
-  if(!(state.plan.events||[]).length && !(state.plan.assignments||[]).length){
-    $('startBtn').disabled = false;   // 开头已禁用，这里必须放开，否则按钮永久灰掉
-    return toast('计划为空，无法开始');
-  }
-  try{
-    await api('/api/start', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({plan: state.plan, account: $('accountSel').value, targets: tlist})});
-    toast('已开始执行');
-    startPolling();
-  }catch(e){
-    $('startBtn').disabled=false;
-    if(e && e.data && Array.isArray(e.data.invalid)) mselCtrl.showWarn(e.data.invalid, e.message);
-    toast('启动失败：'+e.message);
+    if(!(state.plan.events||[]).length && !(state.plan.assignments||[]).length){
+      return toast('计划为空，无法开始');
+    }
+    const curAcct = $('accountSel').value;
+    if(curAcct) saveAccountState(curAcct);
+    try{
+      await api('/api/start', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({plan: state.plan, account: curAcct, targets: tlist})});
+      toast('已开始执行');
+      startPolling();
+    }catch(e){
+      if(e && e.data && Array.isArray(e.data.invalid)) mselCtrl.showWarn(e.data.invalid, e.message);
+      toast('启动失败：'+e.message);
+    }
+  }finally{
+    state.startingSingle = false;
+    syncRunButtons();
   }
 }
+
+async function startDual(){
+  const curAcct = $('accountSel') ? $('accountSel').value : '';
+  if(curAcct) saveAccountState(curAcct);
+  if(!state.instances.length){
+    await checkWechat();
+  }
+  const bound = getBoundInstances();
+  if(bound.length < 2){
+    return toast('当前在线且已绑定的微信不足 2 个，无法同时发送（请先登录两个微信）');
+  }
+  const checked = bound.filter(it => state.dualEnabled[it.account] !== false);
+  if(checked.length < 2){
+    return toast('请在「在线微信实例」中至少勾选 2 个账号参与同时发送');
+  }
+  const missing = checked.filter(it => !getTargetsForAccount(it.account).length);
+  if(missing.length){
+    return toast('请先为以下账号选择发送目标：' + missing.map(it => acctLabel(it.account)).join('、')
+      + '（点实例旁「选目标」切换）');
+  }
+  const acctsMap = (state.lastStatus && state.lastStatus.accounts) || {};
+  const busy = checked.filter(it => acctsMap[it.account] && acctsMap[it.account].running);
+  if(busy.length){
+    return toast('以下账号正在发送中，请先停止：' + busy.map(it => acctLabel(it.account)).join('、'));
+  }
+
+  state.startingDual = true;
+  syncRunButtons();
+  try{
+    const jobs = [];
+    for(const it of checked){
+      const acc = it.account;
+      const lbl = acctLabel(acc);
+      const rawItems = getTargetsForAccount(acc);
+      const pre = await WcsMsel.preflightValidateTargets({
+        selected: rawItems,
+        account: acc,
+        apiFn: api
+      });
+      if(!pre.ok){
+        if(acc === curAcct) mselCtrl.showWarn(pre.invalid, pre.error);
+        return toast(`[${lbl}] ${pre.error}`);
+      }
+      const r = await api('/api/plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildPlanPayload(acc, pre.validTargets))
+      });
+      const plan = r.plan;
+      if(!plan){
+        return toast(`[${lbl}] 生成计划失败`);
+      }
+      if(plan.blocked_reason){
+        return toast(`[${lbl}] 现在不能发：${plan.blocked_reason}`);
+      }
+      finalizePlanTargets(plan, pre.validTargets);
+      if(!(plan.events||[]).length && !(plan.assignments||[]).length){
+        return toast(`[${lbl}] 计划为空，无法开始`);
+      }
+      state.accountPlans[acc] = plan;
+      if(acc === curAcct) state.plan = plan;
+      jobs.push({ account: acc, plan: plan, targets: pre.validTargets });
+    }
+    mselCtrl.clearWarn();
+    await api('/api/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jobs })
+    });
+    toast(`已启动 ${jobs.length} 个微信同时发送`);
+    startPolling();
+  }catch(e){
+    if(e && e.data && Array.isArray(e.data.invalid)) mselCtrl.showWarn(e.data.invalid, e.message);
+    toast('双开启动失败：' + e.message);
+  }finally{
+    state.startingDual = false;
+    syncRunButtons();
+  }
+}
+
 async function stop(){
-  try{ await api('/api/stop', {method:'POST'}); toast('已请求停止'); }catch(e){ toast(e.message); }
+  try{
+    await api('/api/stop', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    toast('已请求停止全部任务');
+    pollStatus();
+  }catch(e){ toast(e.message); }
+}
+
+async function stopAccount(acc){
+  if(!acc) return stop();
+  try{
+    await api('/api/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account: acc })
+    });
+    toast(`已请求停止 ${acctLabel(acc)}`);
+    pollStatus();
+  }catch(e){ toast('停止失败：' + e.message); }
 }
 
 function startPolling(){
@@ -1966,10 +2318,56 @@ function startPolling(){
   state.polling = setInterval(pollStatus, 1500);
   pollStatus();
 }
+
+let lastAcctProgHtml = '';
+function renderAccountProgress(acctsMap){
+  const box = $('acctProgressBox');
+  if(!box) return;
+  const entries = Object.entries(acctsMap || {}).filter(([k]) => k !== '' || Object.keys(acctsMap || {}).length === 1);
+  if(!entries.length){
+    box.style.display = 'none';
+    if(lastAcctProgHtml){ box.innerHTML = ''; lastAcctProgHtml = ''; }
+    return;
+  }
+  const html = entries.map(([acc, slot])=>{
+    const lbl = acctLabel(acc);
+    const p = (slot && slot.progress) || {};
+    const sent = p.sent || 0, failed = p.failed || 0, total = p.total || 0;
+    const round = p.round || 0, totalRounds = p.total_rounds || 0;
+    const done = sent + failed;
+    const pct = total ? Math.min(100, Math.round(done / total * 100)) : 0;
+    const running = Boolean(slot && slot.running);
+    const errTxt = (slot && slot.last_error) ? ` · <span style="color:#b42318">${escapeHtml(slot.last_error)}</span>` : '';
+    const statusBadge = running
+      ? '<span class="inst-tag warn">发送中</span>'
+      : (done > 0 ? '<span class="inst-tag ok">已结束</span>' : '<span class="inst-tag">空闲</span>');
+    return `<div class="acct-prog-row" data-account="${escapeHtml(acc)}">
+      <div class="acct-prog-head">
+        <span class="inst-dot${running ? ' busy' : ''}"></span>
+        <span class="acct-prog-name">${escapeHtml(lbl)}</span>
+        ${statusBadge}
+        <span class="inst-tag">第 ${round}/${totalRounds} 轮</span>
+        <span class="inst-tag ok">成功 ${sent}/${total}</span>
+        ${failed ? `<span class="inst-tag warn">失败 ${failed}</span>` : ''}
+        ${running && acc ? `<button type="button" class="btn btn-xs danger acct-stop-btn" data-action="stop" data-account="${escapeHtml(acc)}">停止</button>` : ''}
+      </div>
+      ${errTxt ? `<div class="hint" style="margin:4px 0 0">${errTxt}</div>` : ''}
+      <div class="acct-prog-bar"><i style="width:${pct}%"></i></div>
+    </div>`;
+  }).join('');
+  box.style.display = 'flex';
+  if(html !== lastAcctProgHtml){
+    box.innerHTML = html;
+    lastAcctProgHtml = html;
+  }
+}
+
 async function pollStatus(){
   try{
     const s = await api('/api/status');
+    state.lastStatus = s;
     const p = s.progress||{};
+    const accts = s.accounts || {};
     $('runDot').className = 'dot ' + (s.running ? 'run' : 'on');
     $('runText').textContent = s.running ? '运行中' : '已停止';
     $('pRound').textContent = (p.round||0)+'/'+(p.total_rounds||0);
@@ -1978,44 +2376,130 @@ async function pollStatus(){
     $('pTotal').textContent = p.total||0;
     const done = (p.sent||0)+(p.failed||0);
     $('bar').style.width = p.total ? Math.min(100, done/p.total*100)+'%' : '0%';
-    $('stopBtn').disabled = !s.running;
-    $('startBtn').disabled = s.running;
-    renderLogs(s.logs||[]);
-    // 实例面板的运行态跟随 status 变化（发送中/空闲），不必等 checkWechat 轮询
-    try{
-      const accts = s.accounts || {};
-      const rows = $('instList').children;
-      if(rows && rows.length){
-        // 与 /api/wechat 的顺序对齐：按渲染顺序逐行刷新运行态
-        api('/api/wechat').then(w=>renderInstances(w.instances||[])).catch(()=>{});
-      }
-    }catch(e){ /* 面板不存在时忽略 */ }
+    syncRunButtons();
+    renderAccountProgress(accts);
+    renderLogFilterBar(accts);
+    renderLogs(s.logs||[], accts);
+    // 直接叠加 s.accounts 运行态到缓存的 state.instances，不再每 1.5s 刷 /api/wechat
+    if(state.instances && state.instances.length){
+      renderInstances(state.instances, accts);
+    }else if(s.running){
+      checkWechat();
+    }
     if(!s.running && state.polling && done>0){ clearInterval(state.polling); state.polling=null; }
   }catch(e){ /* 忽略轮询错误 */ }
 }
-let lastLogCount = 0;
-function renderLogs(logs){
-  if(logs.length === lastLogCount) return;
-  const grown = logs.length > lastLogCount && lastLogCount > 0;
-  const from = grown ? lastLogCount : 0;
-  lastLogCount = logs.length;
+
+function annotateLogs(logs, accountsMap){
+  const accts = accountsMap || {};
+  const keys = Object.keys(accts);
+  if(!logs || !logs.length){
+    const merged = [];
+    for(const acc of keys){
+      const arr = (accts[acc] && accts[acc].logs) || [];
+      for(const it of arr) merged.push(Object.assign({}, it, { acc }));
+    }
+    return merged;
+  }
+  const cursors = {};
+  for(const acc of keys){
+    const arr = (accts[acc] && accts[acc].logs) || [];
+    cursors[acc] = arr.length - 1;
+  }
+  const out = new Array(logs.length);
+  for(let i = logs.length - 1; i >= 0; i--){
+    const item = logs[i] || {};
+    let matchedAcc = '';
+    for(const acc of keys){
+      const arr = (accts[acc] && accts[acc].logs) || [];
+      const idx = cursors[acc];
+      for(let probe = idx; probe >= 0 && probe >= idx - 3; probe--){
+        const cand = arr[probe];
+        if(cand && cand.time === item.time && cand.level === item.level && cand.msg === item.msg){
+          matchedAcc = acc;
+          cursors[acc] = probe - 1;
+          break;
+        }
+      }
+      if(matchedAcc) break;
+    }
+    out[i] = Object.assign({}, item, { acc: matchedAcc });
+  }
+  return out;
+}
+
+let lastLogBarSig = '';
+function renderLogFilterBar(acctsMap){
+  const bar = $('logFilterBar');
+  if(!bar) return;
+  const acctKeys = Object.keys(acctsMap || {}).filter(Boolean);
+  if(!acctKeys.length){
+    bar.style.display = 'none';
+    lastLogBarSig = '';
+    return;
+  }
+  if(state.logFilter !== 'all' && !acctsMap[state.logFilter]){
+    state.logFilter = 'all';
+  }
+  const sig = state.logFilter + '|' + acctKeys.map(k => k + ':' + acctLabel(k)).join(',');
+  if(sig === lastLogBarSig) return;
+  lastLogBarSig = sig;
+  const btns = [{ key: 'all', label: '全部日志' }]
+    .concat(acctKeys.map(k => ({ key: k, label: acctLabel(k) })));
+  bar.style.display = 'flex';
+  bar.innerHTML = btns.map(b =>
+    `<button type="button" class="btn log-filter-btn${state.logFilter === b.key ? ' active' : ''}" data-log-acct="${escapeHtml(b.key)}">${escapeHtml(b.label)}</button>`
+  ).join('');
+}
+
+let lastLogSig = '';
+let lastLogLen = 0;
+function renderLogs(logs, accountsMap){
+  const accts = accountsMap || (state.lastStatus && state.lastStatus.accounts) || {};
+  let items;
+  if(state.logFilter !== 'all' && accts[state.logFilter]){
+    items = (accts[state.logFilter].logs || []).map(it => Object.assign({}, it, { acc: state.logFilter }));
+  }else{
+    items = annotateLogs(logs, accts);
+  }
+  const tail = items.length ? items[items.length - 1] : null;
+  const sig = state.logFilter + '|' + items.length + '|' + (tail ? `${tail.time}|${tail.level}|${tail.msg}|${tail.acc}` : '');
+  if(sig === lastLogSig) return;
+  const grown = items.length > lastLogLen && lastLogLen > 0;
+  const from = grown ? lastLogLen : 0;
+  lastLogSig = sig;
+  lastLogLen = items.length;
   const box = $('logs');
-  box.innerHTML = logs.map((l,i)=>`<div class="l${grown && i>=from ? ' lin' : ''}"><span class="t">${l.time}</span> <span class="lv-${l.level}">${escapeHtml(l.msg)}</span></div>`).join('');
+  if(!items.length){
+    box.innerHTML = '<div class="l"><span class="t">等待开始…</span></div>';
+    return;
+  }
+  box.innerHTML = items.map((l,i)=>{
+    const acctPrefix = l.acc ? `<span class="lv-ACCT">[${escapeHtml(acctLabel(l.acc))}]</span> ` : '';
+    return `<div class="l${grown && i>=from ? ' lin' : ''}"><span class="t">${escapeHtml(l.time||'')}</span> ${acctPrefix}<span class="lv-${escapeHtml(l.level||'INFO')}">${escapeHtml(l.msg||'')}</span></div>`;
+  }).join('');
   box.scrollTop = box.scrollHeight;
 }
 
 async function checkWechat(){
   try{
     const w = await api('/api/wechat');
+    state.instances = Array.isArray(w.instances) ? w.instances : [];
+    for(const it of state.instances){
+      if(it && it.account && it.bound !== false && state.dualEnabled[it.account] === undefined){
+        state.dualEnabled[it.account] = true;
+      }
+    }
     $('wxWarn').style.display = w.found ? 'none' : 'block';
-    renderInstances(w.instances || []);
+    renderInstances(state.instances, state.lastStatus && state.lastStatus.accounts);
+    updateDualControls();
     return w.found;
   }catch(e){ return false; }
 }
 
 /* ---------- 双微信实例面板 ---------- */
 let lastInstHtml = '';
-function renderInstances(insts){
+function renderInstances(insts, acctsMap){
   const panel = $('instPanel');
   if(!panel) return;
   if(!insts || !insts.length){
@@ -2023,17 +2507,43 @@ function renderInstances(insts){
     lastInstHtml = '';
     return;
   }
+  const curSel = $('accountSel') ? $('accountSel').value : '';
+  const slotMap = acctsMap || (state.lastStatus && state.lastStatus.accounts) || {};
+  const titleEl = $('instTitle');
+  if(titleEl){
+    const boundCnt = insts.filter(it => it && it.bound !== false && it.account).length;
+    titleEl.innerHTML = `<span>在线微信实例（${insts.length} 个 · 已绑定 ${boundCnt} 个）</span>`
+      + (boundCnt >= 2 ? '<small>勾选参与双开，点「选目标」切换配置</small>' : '');
+  }
   const html = insts.map((it, i)=>{
     const nick = it.nickname || it.wxid || ('微信窗口 ' + (i+1));
     const acc = it.account || '';
     const bound = it.bound !== false && acc;
-    const running = !!it.running;
-    return `<div class="inst-row" style="animation-delay:${(i*0.05).toFixed(2)}s">
+    const slot = bound && slotMap[acc] ? slotMap[acc] : null;
+    const running = slot ? Boolean(slot.running) : Boolean(it.running);
+    const prog = slot && slot.progress ? slot.progress : null;
+    const sent = prog ? (prog.sent || 0) : 0;
+    const total = prog ? (prog.total || 0) : 0;
+    const tgtCount = bound ? getTargetsForAccount(acc).length : 0;
+    const isCur = Boolean(bound && curSel === acc);
+    const checked = bound && state.dualEnabled[acc] !== false;
+    const hwndHex = it.hwnd ? ('0x' + Number(it.hwnd).toString(16)) : '–';
+    const statusText = running ? (total ? `发送中 ${sent}/${total}` : '发送中') : '空闲';
+    return `<div class="inst-row${isCur ? ' active-acct' : ''}" data-account="${escapeHtml(acc)}" style="animation-delay:${(i*0.05).toFixed(2)}s">
+      <input type="checkbox" class="inst-dual-chk" data-account="${escapeHtml(acc)}" ${checked ? 'checked' : ''} ${bound ? '' : 'disabled'} title="参与双开同时发送 / 双账号自动任务">
       <span class="inst-dot${running ? ' busy' : ''}"></span>
-      <span class="inst-name" title="${escapeHtml(acc)}">${escapeHtml(nick)}</span>
-      ${running ? '<span class="inst-tag warn">发送中</span>' : '<span class="inst-tag ok">空闲</span>'}
-      ${bound ? '<span class="inst-tag">已绑定</span>'
-              : '<span class="inst-tag warn">未识别账号</span>'}
+      <span class="inst-name" title="${escapeHtml(acc + (it.pid ? ' · PID ' + it.pid : '') + ' · hwnd ' + hwndHex)}">${escapeHtml(nick)}</span>
+      <span class="inst-tag" title="窗口句柄 / 进程 PID">PID ${escapeHtml(it.pid || '–')} · ${escapeHtml(hwndHex)}</span>
+      <span class="inst-tag ${running ? 'warn' : 'ok'}">${escapeHtml(statusText)}</span>
+      ${bound
+        ? `<span class="inst-tag ${tgtCount > 0 ? 'blue' : ''}" title="已配置发送目标数">目标 ${tgtCount}</span>`
+        : '<span class="inst-tag warn">未识别账号</span>'}
+      ${bound
+        ? `<button type="button" class="btn btn-xs inst-switch-btn" data-action="switch" data-account="${escapeHtml(acc)}">${isCur ? '当前配置中' : '选目标'}</button>`
+        : ''}
+      ${bound
+        ? `<button type="button" class="btn btn-xs danger inst-stop-btn" data-action="stop" data-account="${escapeHtml(acc)}" ${running ? '' : 'disabled'}>停止</button>`
+        : ''}
     </div>`;
   }).join('');
   panel.style.display = 'block';
@@ -2043,9 +2553,45 @@ function renderInstances(insts){
 /* ---------- 事件绑定 ---------- */
 // 多选下拉与框选/全选事件已由 mselCtrl 统一绑定
 $('accountSel').addEventListener('change', e=>{
-  mselCtrl.clearAll();
-  loadContacts(e.target.value);
+  switchAccount(e.target.value);
 });
+if($('instList')){
+  $('instList').addEventListener('change', e=>{
+    const chk = e.target && e.target.closest ? e.target.closest('.inst-dual-chk') : null;
+    if(!chk) return;
+    const acc = chk.dataset.account || '';
+    if(acc){
+      state.dualEnabled[acc] = chk.checked;
+      updateDualControls();
+    }
+  });
+  $('instList').addEventListener('click', e=>{
+    const btn = e.target && e.target.closest ? e.target.closest('button[data-action]') : null;
+    if(!btn) return;
+    const act = btn.dataset.action;
+    const acc = btn.dataset.account || '';
+    if(act === 'switch' && acc) switchAccount(acc);
+    else if(act === 'stop' && acc) stopAccount(acc);
+  });
+}
+if($('acctProgressBox')){
+  $('acctProgressBox').addEventListener('click', e=>{
+    const btn = e.target && e.target.closest ? e.target.closest('button[data-action="stop"]') : null;
+    if(!btn) return;
+    const acc = btn.dataset.account || '';
+    if(acc) stopAccount(acc);
+  });
+}
+if($('logFilterBar')){
+  $('logFilterBar').addEventListener('click', e=>{
+    const btn = e.target && e.target.closest ? e.target.closest('button[data-log-acct]') : null;
+    if(!btn) return;
+    state.logFilter = btn.dataset.logAcct || 'all';
+    const s = state.lastStatus || {};
+    renderLogFilterBar(s.accounts || {});
+    renderLogs(s.logs || [], s.accounts || {});
+  });
+}
 $('saveMsgs').addEventListener('click', saveMessages);
 $('reloadMsgs').addEventListener('click', loadMessages);
 // 模式切换：本地即时预览条数，保存时写回后端
@@ -2071,6 +2617,11 @@ function previewCount(){
 }
 $('genPlan').addEventListener('click', genPlan);
 $('startBtn').addEventListener('click', start);
+if($('startDualBtn')) $('startDualBtn').addEventListener('click', startDual);
+if($('stopCurBtn')) $('stopCurBtn').addEventListener('click', ()=>{
+  const cur = $('accountSel') ? $('accountSel').value : '';
+  if(cur) stopAccount(cur);
+});
 $('stopBtn').addEventListener('click', stop);
 
 /* 素材来源切换 */
@@ -2150,7 +2701,8 @@ $('reloadTargets').addEventListener('click', loadTargets);
 $('applyCuts').addEventListener('click', applyCuts);
 
 /* 自动运行 */
-$('saveAutoTargets').addEventListener('click', saveAutoTargets);
+$('saveAutoTargets').addEventListener('click', ()=>saveAutoTargets(false));
+if($('saveDualAutoBtn')) $('saveDualAutoBtn').addEventListener('click', ()=>saveAutoTargets(true));
 $('autoRunNow').addEventListener('click', autoRunNow);
 $('autostartChk').addEventListener('change', toggleAutostart);
 

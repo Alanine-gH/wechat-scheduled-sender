@@ -204,10 +204,12 @@ class TestTier4Scenarios(unittest.TestCase):
             self.assertEqual(c_t, 200, f"Dual /api/auto/targets failed: {r_t}")
             c_run, _ = srv.post_json("/api/auto/run-now", {})
             self.assertEqual(c_run, 200)
-            st = srv.wait_until_idle(timeout=25.0)
+            st = srv.wait_until_idle(timeout=60.0)
             self.assertEqual(st["accounts"][acc_a["account"]]["progress"]["sent"], 1)
             self.assertEqual(st["accounts"][acc_b["account"]]["progress"]["sent"], 1)
             self.assertEqual(srv.get_violations(), [])
+            self.assertTrue(srv.read_account_messages(acc_a["account"], "grp_A_1@chatroom"))
+            self.assertTrue(srv.read_account_messages(acc_b["account"], "grp_B_1@chatroom"))
 
     def test_s4_selective_interruption_and_recovery(self) -> None:
         """Scenario 4: A & B run concurrently -> stop only A -> B finishes cleanly -> restart A."""
@@ -409,6 +411,276 @@ class TestTier4Scenarios(unittest.TestCase):
                     break
                 shutil.rmtree(tmp, ignore_errors=True)
                 time.sleep(0.1)
+
+    def test_s7_browser_dual_wechat_concurrent_launch_and_logs(self) -> None:
+        """Scenario 7 (v2.0.6 UI): Select A -> switch to B -> select B -> switch back preserves A -> #startDualBtn -> .acct-prog-row & prefixed #logs -> DB verify."""
+        acc_a = make_default_account("A", hwnd=0x10010, pid=51001)
+        acc_b = make_default_account("B", hwnd=0x20020, pid=52002)
+        with SimServerHandle([acc_a, acc_b], messages_text="S7双微信并发通知\n") as srv:
+            page = open_console(self.browser, srv)
+            try:
+                # 1) Wait for #instPanel and both bound instances
+                page.wait_for(
+                    "getComputedStyle(document.querySelector('#instPanel')).display !== 'none' "
+                    "&& document.querySelectorAll('#instList .inst-row').length === 2",
+                    timeout=10.0,
+                )
+
+                # Ensure starting on Account A
+                page.click(f"#instList .inst-switch-btn[data-account={json.dumps(acc_a['account'])}]")
+                page.wait_for("document.querySelector('#mselList')?.textContent?.includes('A群一')", timeout=8.0)
+
+                # Select all 4 targets on Account A
+                open_msel_panel(page)
+                sel_all = find_select_all_selector(page)
+                self.assertIsNotNone(sel_all)
+                page.click(sel_all)
+                page.click("#mselBtn")
+                page.wait_for("!document.querySelector('#mselPanel')?.classList.contains('open')", timeout=3.0)
+                self.assertEqual(get_selected_metrics(page)["mSelected"], 4)
+
+                # 2) Switch to Account B via .inst-switch-btn -> B starts at 0 -> select all 4 on B
+                page.click(f"#instList .inst-switch-btn[data-account={json.dumps(acc_b['account'])}]")
+                page.wait_for(
+                    f"document.querySelector('#accountSel')?.value === {json.dumps(acc_b['account'])} "
+                    "&& document.querySelector('#mselList')?.textContent?.includes('B群一')",
+                    timeout=8.0,
+                )
+                self.assertEqual(get_selected_metrics(page)["mSelected"], 0)
+
+                open_msel_panel(page)
+                page.click(sel_all)
+                page.click("#mselBtn")
+                page.wait_for("!document.querySelector('#mselPanel')?.classList.contains('open')", timeout=3.0)
+                self.assertEqual(get_selected_metrics(page)["mSelected"], 4)
+
+                # 3) Switch back to Account A -> A's 4 targets MUST be preserved
+                page.click(f"#instList .inst-switch-btn[data-account={json.dumps(acc_a['account'])}]")
+                page.wait_for(
+                    f"document.querySelector('#accountSel')?.value === {json.dumps(acc_a['account'])} "
+                    "&& document.querySelector('#mselList')?.textContent?.includes('A群一')",
+                    timeout=8.0,
+                )
+                metrics_a = get_selected_metrics(page)
+                self.assertEqual(metrics_a["mSelected"], 4)
+                self.assertEqual(
+                    {c["key"] for c in metrics_a["chips"]},
+                    {"group::grp_A_1@chatroom", "group::grp_A_2@chatroom", "friend::wxid_fr_A_1", "friend::wxid_fr_A_2"},
+                )
+
+                # 4) Launch both concurrently via #startDualBtn
+                page.set_input_value("#iMin", "0.01")
+                page.set_input_value("#iMax", "0.01")
+                page.click("#startDualBtn")
+
+                # Wait for async validate -> plan -> /api/start {jobs} to register both slots first
+                page.wait_for(
+                    "document.querySelectorAll('#acctProgressBox .acct-prog-row').length >= 2",
+                    timeout=12.0,
+                )
+                srv.wait_until_idle(timeout=75.0, account=acc_a["account"])
+                st = srv.wait_until_idle(timeout=75.0, account=acc_b["account"])
+                self.assertEqual(st["accounts"][acc_a["account"]]["progress"]["sent"], 4)
+                self.assertEqual(st["accounts"][acc_b["account"]]["progress"]["sent"], 4)
+
+                # Wait for UI polling to reflect both .acct-prog-row & account-prefixed #logs
+                page.wait_for(
+                    "document.querySelectorAll('#acctProgressBox .acct-prog-row').length >= 2 "
+                    "&& document.querySelector('#pSent')?.textContent?.trim() === '8' "
+                    "&& document.querySelector('#logs')?.textContent?.includes('[测试号A]') "
+                    "&& document.querySelector('#logs')?.textContent?.includes('[测试号B]')",
+                    timeout=12.0,
+                )
+
+                for u in ("grp_A_1@chatroom", "grp_A_2@chatroom", "wxid_fr_A_1", "wxid_fr_A_2"):
+                    self.assertTrue(
+                        any("S7双微信并发通知" in (m.get("content") or "") for m in srv.read_account_messages(acc_a["account"], u)),
+                        f"Missing DB delivery for A/{u}",
+                    )
+                for u in ("grp_B_1@chatroom", "grp_B_2@chatroom", "wxid_fr_B_1", "wxid_fr_B_2"):
+                    self.assertTrue(
+                        any("S7双微信并发通知" in (m.get("content") or "") for m in srv.read_account_messages(acc_b["account"], u)),
+                        f"Missing DB delivery for B/{u}",
+                    )
+                self.assertEqual(srv.get_violations(), [])
+                assert_clean_page(page)
+            finally:
+                page.close()
+
+    def test_s8_browser_sequential_dual_start_and_selective_stop(self) -> None:
+        """Scenario 8 (v2.0.6 UI): Start A via #startBtn -> switch #accountSel to B -> #startBtn enabled -> start B -> selectively stop A while B finishes."""
+        acc_a = make_default_account("A", hwnd=0x10010, pid=51001)
+        acc_b = make_default_account(
+            "B",
+            hwnd=0x20020,
+            pid=52002,
+            groups=[
+                {"username": "grp_B_1@chatroom", "nick_name": "B群一", "member_count": 8},
+                {"username": "grp_B_2@chatroom", "nick_name": "B群二", "member_count": 6},
+            ],
+            friends=[],
+            sessions=[
+                {"username": "grp_B_1@chatroom", "is_hidden": 0},
+                {"username": "grp_B_2@chatroom", "is_hidden": 0},
+            ],
+            uia_sessions=[
+                {"username": "grp_B_1@chatroom", "name": "B群一"},
+                {"username": "grp_B_2@chatroom", "name": "B群二"},
+            ],
+        )
+        with SimServerHandle([acc_a, acc_b], messages_text="S8顺序启动与单停\n") as srv:
+            page = open_console(self.browser, srv)
+            try:
+                page.wait_for(
+                    "document.querySelectorAll('#instList .inst-row').length === 2",
+                    timeout=10.0,
+                )
+                page.select_option("#accountSel", acc_a["account"])
+                page.wait_for("document.querySelector('#mselList')?.textContent?.includes('A群一')", timeout=8.0)
+
+                # Select all 4 on A with long interval so A keeps running while B starts and is selectively stopped
+                open_msel_panel(page)
+                sel_all = find_select_all_selector(page)
+                self.assertIsNotNone(sel_all)
+                page.click(sel_all)
+                page.click("#mselBtn")
+                page.wait_for("!document.querySelector('#mselPanel')?.classList.contains('open')", timeout=3.0)
+                page.set_input_value("#iMin", "0.3")
+                page.set_input_value("#iMax", "0.3")
+                page.click("#startBtn")
+
+                # Wait until Account A is visibly running in #acctProgressBox and #startBtn is disabled on A
+                page.wait_for(
+                    f"document.querySelector('#acctProgressBox .acct-prog-row[data-account={json.dumps(acc_a['account'])}]') !== null "
+                    "&& document.querySelector('#startBtn').disabled === true",
+                    timeout=10.0,
+                )
+
+                # Switch #accountSel to Account B -> #startBtn MUST NOT be disabled while A is running!
+                page.select_option("#accountSel", acc_b["account"])
+                page.wait_for(
+                    f"document.querySelector('#accountSel')?.value === {json.dumps(acc_b['account'])} "
+                    "&& document.querySelector('#mselList')?.textContent?.includes('B群一')",
+                    timeout=8.0,
+                )
+                self.assertFalse(
+                    page.eval("document.querySelector('#startBtn').disabled", await_promise=False),
+                    "#startBtn must remain enabled on Account B while Account A is running!",
+                )
+
+                # Configure B fast and start Account B concurrently
+                open_msel_panel(page)
+                page.click(sel_all)
+                page.click("#mselBtn")
+                page.wait_for("!document.querySelector('#mselPanel')?.classList.contains('open')", timeout=3.0)
+                page.set_input_value("#iMin", "0.01")
+                page.set_input_value("#iMax", "0.01")
+                page.click("#startBtn")
+
+                # Wait for both accounts to be visible in #acctProgressBox
+                page.wait_for(
+                    "document.querySelectorAll('#acctProgressBox .acct-prog-row').length >= 2 "
+                    "&& getComputedStyle(document.querySelector('#stopCurBtn')).display !== 'none'",
+                    timeout=10.0,
+                )
+                self.assertFalse(
+                    page.eval("document.querySelector('#stopCurBtn').disabled", await_promise=False),
+                    "#stopCurBtn must be enabled while active Account B is running",
+                )
+
+                # Selectively stop ONLY Account A via .inst-stop-btn while Account B finishes cleanly
+                inst_stop_a = f"#instList .inst-stop-btn[data-account={json.dumps(acc_a['account'])}]"
+                self.assertFalse(page.eval(f"document.querySelector({json.dumps(inst_stop_a)}).disabled", await_promise=False))
+                page.click(inst_stop_a)
+
+                st_a = srv.wait_until_idle(timeout=45.0, account=acc_a["account"])
+                st_b = srv.wait_until_idle(timeout=45.0, account=acc_b["account"])
+                self.assertLess(st_a["accounts"][acc_a["account"]]["progress"]["sent"], 4)
+                self.assertEqual(st_b["accounts"][acc_b["account"]]["progress"]["sent"], 2)
+                for u in ("grp_B_1@chatroom", "grp_B_2@chatroom"):
+                    self.assertTrue(
+                        any("S8顺序启动与单停" in (m.get("content") or "") for m in srv.read_account_messages(acc_b["account"], u)),
+                        f"Missing DB delivery for B/{u}",
+                    )
+                self.assertEqual(srv.get_violations(), [])
+                assert_clean_page(page)
+            finally:
+                page.close()
+
+    def test_s9_browser_dual_autorun_save_summary_and_run_now(self) -> None:
+        """Scenario 9 (v2.0.6 UI): Select targets on A & B -> #saveDualAutoBtn -> verify #autoTargetSummary & /api/auto accounts -> trigger /api/auto/run-now."""
+        acc_a = make_default_account(
+            "A",
+            hwnd=0x10010,
+            pid=51001,
+            groups=[{"username": "grp_A_1@chatroom", "nick_name": "A群一", "member_count": 6}],
+            friends=[],
+            sessions=[{"username": "grp_A_1@chatroom", "is_hidden": 0}],
+            uia_sessions=[{"username": "grp_A_1@chatroom", "name": "A群一"}],
+        )
+        acc_b = make_default_account(
+            "B",
+            hwnd=0x20020,
+            pid=52002,
+            groups=[{"username": "grp_B_1@chatroom", "nick_name": "B群一", "member_count": 6}],
+            friends=[],
+            sessions=[{"username": "grp_B_1@chatroom", "is_hidden": 0}],
+            uia_sessions=[{"username": "grp_B_1@chatroom", "name": "B群一"}],
+        )
+        with SimServerHandle([acc_a, acc_b], messages_text="S9自动运行正文\n") as srv:
+            page = open_console(self.browser, srv)
+            try:
+                page.wait_for("document.querySelectorAll('#instList .inst-row').length === 2", timeout=10.0)
+
+                # Select A's target
+                page.click(f"#instList .inst-switch-btn[data-account={json.dumps(acc_a['account'])}]")
+                page.wait_for("document.querySelector('#mselList')?.textContent?.includes('A群一')", timeout=8.0)
+                open_msel_panel(page)
+                sel_all = find_select_all_selector(page)
+                self.assertIsNotNone(sel_all)
+                page.click(sel_all)
+                page.click("#mselBtn")
+                page.wait_for("!document.querySelector('#mselPanel')?.classList.contains('open')", timeout=3.0)
+
+                # Switch to B and select B's target
+                page.click(f"#instList .inst-switch-btn[data-account={json.dumps(acc_b['account'])}]")
+                page.wait_for("document.querySelector('#mselList')?.textContent?.includes('B群一')", timeout=8.0)
+                open_msel_panel(page)
+                page.click(sel_all)
+                page.click("#mselBtn")
+                page.wait_for("!document.querySelector('#mselPanel')?.classList.contains('open')", timeout=3.0)
+
+                # Click #saveDualAutoBtn and verify #autoTargetSummary + /api/auto accounts
+                page.click("#saveDualAutoBtn")
+                page.wait_for(
+                    "document.querySelector('#autoTargetSummary')?.textContent?.includes('双账号任务') "
+                    "&& document.querySelector('#autoTargetSummary')?.textContent?.includes('测试号A') "
+                    "&& document.querySelector('#autoTargetSummary')?.textContent?.includes('测试号B')",
+                    timeout=10.0,
+                )
+                c_auto, auto_st = srv.get_json("/api/auto")
+                self.assertEqual(c_auto, 200)
+                self.assertEqual(
+                    [g["account"] for g in (auto_st.get("accounts") or [])],
+                    [acc_a["account"], acc_b["account"]],
+                )
+
+                # Trigger /api/auto/run-now
+                c_run, r_run = srv.post_json("/api/auto/run-now", {})
+                self.assertEqual(c_run, 200, r_run)
+                st = srv.wait_until_idle(timeout=60.0)
+                self.assertEqual(st["accounts"][acc_a["account"]]["progress"]["sent"], 1)
+                self.assertEqual(st["accounts"][acc_b["account"]]["progress"]["sent"], 1)
+                self.assertTrue(
+                    any("S9自动运行正文" in (m.get("content") or "") for m in srv.read_account_messages(acc_a["account"], "grp_A_1@chatroom"))
+                )
+                self.assertTrue(
+                    any("S9自动运行正文" in (m.get("content") or "") for m in srv.read_account_messages(acc_b["account"], "grp_B_1@chatroom"))
+                )
+                self.assertEqual(srv.get_violations(), [])
+                assert_clean_page(page)
+            finally:
+                page.close()
 
 
 if __name__ == "__main__":

@@ -247,6 +247,7 @@ def bind_wechat_instances(
     windows: Optional[List[Dict[str, Any]]] = None,
     restore: bool = True,
     refresh: bool = False,
+    force_refresh: bool = False,
 ) -> List[Dict[str, Any]]:
     """把所有在线微信窗口（hwnd, pid）密码学绑定到对应的本地账号。
 
@@ -262,7 +263,7 @@ def bind_wechat_instances(
     探测是 CPU 密集操作（256k 次 PBKDF2 × 每账号多页 × 每 PID）。双账号
     并发 start 时两个执行线程会**同时**进来，各自全量探测把 CPU 打满、
     两个都要等 7s+；所以带在途去重：第二个线程等第一个算完直接取结果。
-    显式传 ``windows``（测试/诊断）或 ``refresh=True`` 时绕过缓存与去重。
+    显式传 ``windows``（测试/诊断）或 ``refresh=True``/``force_refresh=True`` 时绕过缓存与去重。
     """
     if windows is None:
         import sender as _sender_mod
@@ -276,288 +277,351 @@ def bind_wechat_instances(
     if not wins:
         return []
 
-    # ---- TTL 缓存 + 在途去重（仅 windows=None 的全量探测路径）--------
+    force = bool(refresh or force_refresh)
     resolved_dir = db_dir or _resolve_db_dir()
-    cache_key = json.dumps({
-        "db_dir": resolved_dir or "",
-        "wins": sorted((int(w.get("hwnd") or 0), int(w.get("pid") or 0))
-                       for w in wins),
-    }, ensure_ascii=False)
-    if windows is None and not refresh:
-        while True:
-            with _BINDINGS_LOCK:
-                if (_BINDINGS_CACHE["key"] == cache_key
-                        and time.time() - _BINDINGS_CACHE["at"] < _BINDINGS_TTL):
-                    return [dict(x) for x in _BINDINGS_CACHE["value"]]
-                ev = _BINDINGS_INFLIGHT.get(cache_key)
-                if ev is None:
-                    # 第一个到达者负责探测
-                    _BINDINGS_INFLIGHT[cache_key] = threading.Event()
-                    break
-            # 后来者等第一个算完
-            ev.wait(timeout=30.0)
-            with _BINDINGS_LOCK:
-                if _BINDINGS_INFLIGHT_VAL.get(cache_key) is not None:
-                    return [dict(x) for x in _BINDINGS_INFLIGHT_VAL[cache_key]]
-        # 走到这里 = 本线程负责探测（_BINDINGS_INFLIGHT 已登记）
-    def _publish_and_return(items: List[Dict[str, Any]]):
-        """早退路径也要发布结果：等待中的线程不能白等 30 秒。"""
-        if windows is None:
-            with _BINDINGS_LOCK:
-                _BINDINGS_CACHE["key"] = cache_key
-                _BINDINGS_CACHE["at"] = time.time()
-                _BINDINGS_CACHE["value"] = [dict(x) for x in items]
-                _BINDINGS_INFLIGHT_VAL[cache_key] = [dict(x) for x in items]
-                ev0 = _BINDINGS_INFLIGHT.pop(cache_key, None)
-            if ev0 is not None:
-                ev0.set()
-        return items
-
-    if not resolved_dir or not os.path.isdir(resolved_dir):
-        return _publish_and_return([
-            {
-                "hwnd": int(w["hwnd"]),
-                "pid": int(w.get("pid") or 0),
-                "title": str(w.get("title") or ""),
-                "account": None,
-                "wxid": None,
-                "nickname": "",
-                "bind_source": "none",
-                "bound": False,
-            }
-            for w in wins
-        ])
 
     try:
         import wechatauto.db as _wxdb  # noqa: WPS433
     except Exception:
         _wxdb = None
+    extract_cfg_fn = getattr(_wxdb, "extract_master_key_from_cfg", None) if _wxdb is not None else None
 
-    if _wxdb is None:
-        return _publish_and_return([
-            {
-                "hwnd": int(w["hwnd"]),
-                "pid": int(w.get("pid") or 0),
-                "title": str(w.get("title") or ""),
-                "account": None,
-                "wxid": None,
-                "nickname": "",
-                "bind_source": "none",
-                "bound": False,
-            }
-            for w in wins
-        ])
-
-    WeChatDB = _wxdb.WeChatDB
-    page_sz = int(getattr(_wxdb, "PAGE_SZ", 4096))
-    kdf_iter = int(getattr(WeChatDB, "KDF_ITER", 256000))
-    verify_enc = _wxdb._verify_enc_key
-    pbkdf2_fn = _wxdb._pbkdf2
-    extract_cfg_fn = getattr(_wxdb, "extract_master_key_from_cfg", None)
-    find_dirs_fn = getattr(_wxdb, "_find_account_dirs", None)
-
-    acct_dirs = find_dirs_fn(resolved_dir) if callable(find_dirs_fn) else wxdir.account_dirs(resolved_dir)
-    accounts_meta: List[Dict[str, Any]] = []
-    all_db_files: List[Tuple[str, str, int]] = []
-    for acct_dir in (acct_dirs or []):
-        acct = os.path.basename(acct_dir)
-        acct_wxid = re.sub(r"_\w{4}$", "", acct)
-        db_files = _account_db_files(acct_dir)
-        if not db_files:
-            continue
-        all_db_files.extend(db_files)
-        pages: List[Tuple[str, bytes]] = []
-        for rel, path, _sz in db_files:
-            p1 = _read_page1(path, page_sz)
-            if p1 is not None:
-                pages.append((rel, p1))
-            if len(pages) >= 3:
-                break
-        if pages:
-            accounts_meta.append({
-                "account": acct,
-                "wxid": acct_wxid,
-                "pages": pages,
-            })
-
-    if not accounts_meta:
-        return _publish_and_return([
-            {
-                "hwnd": int(w["hwnd"]),
-                "pid": int(w.get("pid") or 0),
-                "title": str(w.get("title") or ""),
-                "account": None,
-                "wxid": None,
-                "nickname": "",
-                "bind_source": "none",
-                "bound": False,
-            }
-            for w in wins
-        ])
-
-    # 对每个唯一 PID 只探测一次，记录所有通过 HMAC 的候选账号列表
-    pid_candidates: Dict[int, List[Dict[str, Any]]] = {}
+    # 唯一 PID 列表
     unique_pids: List[int] = []
     for w in wins:
         pid = int(w.get("pid") or 0)
-        if pid > 0 and pid not in pid_candidates:
-            pid_candidates[pid] = []
+        if pid > 0 and pid not in unique_pids:
             unique_pids.append(pid)
 
-    for pid in unique_pids:
-        matches: List[Dict[str, Any]] = []
-
-        # 路径 A：extract_master_key_from_cfg(pid) + PBKDF2 + 页1 HMAC 验证
-        if callable(extract_cfg_fn):
+    # 轻指纹：预取每个 PID 的 (master_hex, cfg_wxid) 纳入 cache_key。
+    # 这样同 PID/hwnd 在 20s 内扫码登录、登出或切换账号时，cache_key 立即变化，
+    # 不会命中旧账号缓存；账号未变时则直接命中 20s 缓存，避免重跑 256k PBKDF2。
+    prefetched_cfg: Dict[int, Any] = {}
+    cfg_fp: List[Tuple[int, str, str]] = []
+    if windows is None and callable(extract_cfg_fn):
+        for pid in unique_pids:
             try:
-                cfg = extract_cfg_fn(pid)
+                cfg_val = extract_cfg_fn(pid)
             except Exception:
-                cfg = None
-            if cfg and isinstance(cfg, (tuple, list)) and len(cfg) >= 1 and cfg[0]:
-                master_hex = str(cfg[0]).strip()
-                cfg_wxid = str((cfg[2] if len(cfg) >= 3 else "") or "").strip()
+                cfg_val = None
+            prefetched_cfg[pid] = cfg_val
+            if cfg_val and isinstance(cfg_val, (tuple, list)) and len(cfg_val) >= 1 and cfg_val[0]:
+                mh = str(cfg_val[0]).strip()
+                cw = str((cfg_val[2] if len(cfg_val) >= 3 else "") or "").strip()
+                cfg_fp.append((pid, mh, cw))
+            else:
+                cfg_fp.append((pid, "", ""))
+
+    # ---- TTL 缓存 + 在途去重（仅 windows=None 的全量探测路径）--------
+    cache_key = json.dumps({
+        "db_dir": resolved_dir or "",
+        "wins": sorted((int(w.get("hwnd") or 0), int(w.get("pid") or 0), str(w.get("title") or ""))
+                       for w in wins),
+        "cfg": cfg_fp,
+    }, ensure_ascii=False)
+    inflight_registered = False
+    inflight_ev: Optional[threading.Event] = None
+    if windows is None and not force:
+        while True:
+            with _BINDINGS_LOCK:
+                if (_BINDINGS_CACHE["key"] == cache_key
+                        and _BINDINGS_CACHE["value"] is not None
+                        and time.time() - _BINDINGS_CACHE["at"] < _BINDINGS_TTL):
+                    return [dict(x) for x in _BINDINGS_CACHE["value"]]
+                ev = _BINDINGS_INFLIGHT.get(cache_key)
+                if ev is None:
+                    # 第一个到达者负责探测
+                    _BINDINGS_INFLIGHT_VAL.pop(cache_key, None)
+                    inflight_ev = threading.Event()
+                    _BINDINGS_INFLIGHT[cache_key] = inflight_ev
+                    inflight_registered = True
+                    break
+            # 后来者等第一个算完
+            waited_ok = ev.wait(timeout=30.0)
+            with _BINDINGS_LOCK:
+                val_entry = _BINDINGS_INFLIGHT_VAL.get(cache_key)
+                if val_entry is not None:
+                    ts, cached_items = val_entry
+                    if time.time() - ts < _BINDINGS_TTL:
+                        return [dict(x) for x in cached_items]
+                    _BINDINGS_INFLIGHT_VAL.pop(cache_key, None)
+                if not waited_ok and _BINDINGS_INFLIGHT.get(cache_key) is ev:
+                    _BINDINGS_INFLIGHT.pop(cache_key, None)
+        # 走到这里 = 本线程负责探测（_BINDINGS_INFLIGHT 已登记）
+
+    def _publish_and_return(items: List[Dict[str, Any]]):
+        """发布结果并唤醒等待线程；未全部绑定的结果不进 20s 持久化缓存。"""
+        nonlocal inflight_registered, inflight_ev
+        if windows is None:
+            now_ts = time.time()
+            all_bound = bool(items) and all(bool(x.get("bound")) for x in items)
+            with _BINDINGS_LOCK:
+                if all_bound:
+                    _BINDINGS_CACHE["key"] = cache_key
+                    _BINDINGS_CACHE["at"] = now_ts
+                    _BINDINGS_CACHE["value"] = [dict(x) for x in items]
+                else:
+                    if _BINDINGS_CACHE.get("key") == cache_key:
+                        _BINDINGS_CACHE["key"] = None
+                        _BINDINGS_CACHE["at"] = 0.0
+                        _BINDINGS_CACHE["value"] = None
+                _BINDINGS_INFLIGHT_VAL[cache_key] = (now_ts, [dict(x) for x in items])
+                ev0 = _BINDINGS_INFLIGHT.pop(cache_key, None)
+            if ev0 is not None:
+                ev0.set()
+            inflight_registered = False
+            inflight_ev = None
+        return items
+
+    try:
+        if not resolved_dir or not os.path.isdir(resolved_dir):
+            return _publish_and_return([
+                {
+                    "hwnd": int(w["hwnd"]),
+                    "pid": int(w.get("pid") or 0),
+                    "title": str(w.get("title") or ""),
+                    "account": None,
+                    "wxid": None,
+                    "nickname": "",
+                    "bind_source": "none",
+                    "bound": False,
+                }
+                for w in wins
+            ])
+
+        if _wxdb is None:
+            return _publish_and_return([
+                {
+                    "hwnd": int(w["hwnd"]),
+                    "pid": int(w.get("pid") or 0),
+                    "title": str(w.get("title") or ""),
+                    "account": None,
+                    "wxid": None,
+                    "nickname": "",
+                    "bind_source": "none",
+                    "bound": False,
+                }
+                for w in wins
+            ])
+
+        WeChatDB = _wxdb.WeChatDB
+        page_sz = int(getattr(_wxdb, "PAGE_SZ", 4096))
+        kdf_iter = int(getattr(WeChatDB, "KDF_ITER", 256000))
+        verify_enc = _wxdb._verify_enc_key
+        pbkdf2_fn = _wxdb._pbkdf2
+        find_dirs_fn = getattr(_wxdb, "_find_account_dirs", None)
+
+        acct_dirs = find_dirs_fn(resolved_dir) if callable(find_dirs_fn) else wxdir.account_dirs(resolved_dir)
+        accounts_meta: List[Dict[str, Any]] = []
+        all_db_files: List[Tuple[str, str, int]] = []
+        for acct_dir in (acct_dirs or []):
+            acct = os.path.basename(acct_dir)
+            acct_wxid = re.sub(r"_\w{4}$", "", acct)
+            db_files = _account_db_files(acct_dir)
+            if not db_files:
+                continue
+            all_db_files.extend(db_files)
+            pages: List[Tuple[str, bytes]] = []
+            for rel, path, _sz in db_files:
+                p1 = _read_page1(path, page_sz)
+                if p1 is not None:
+                    pages.append((rel, p1))
+                if len(pages) >= 3:
+                    break
+            if pages:
+                accounts_meta.append({
+                    "account": acct,
+                    "wxid": acct_wxid,
+                    "pages": pages,
+                })
+
+        if not accounts_meta:
+            return _publish_and_return([
+                {
+                    "hwnd": int(w["hwnd"]),
+                    "pid": int(w.get("pid") or 0),
+                    "title": str(w.get("title") or ""),
+                    "account": None,
+                    "wxid": None,
+                    "nickname": "",
+                    "bind_source": "none",
+                    "bound": False,
+                }
+                for w in wins
+            ])
+
+        # 对每个唯一 PID 只探测一次，记录所有通过 HMAC 的候选账号列表
+        pid_candidates: Dict[int, List[Dict[str, Any]]] = {pid: [] for pid in unique_pids}
+
+        for pid in unique_pids:
+            matches: List[Dict[str, Any]] = []
+
+            # 路径 A：extract_master_key_from_cfg(pid) + PBKDF2 + 页1 HMAC 验证
+            if callable(extract_cfg_fn):
+                if pid in prefetched_cfg:
+                    cfg = prefetched_cfg[pid]
+                else:
+                    try:
+                        cfg = extract_cfg_fn(pid)
+                    except Exception:
+                        cfg = None
+                if cfg and isinstance(cfg, (tuple, list)) and len(cfg) >= 1 and cfg[0]:
+                    master_hex = str(cfg[0]).strip()
+                    cfg_wxid = str((cfg[2] if len(cfg) >= 3 else "") or "").strip()
+                    try:
+                        master = bytes.fromhex(master_hex)
+                    except ValueError:
+                        master = b""
+                    if len(master) == 32:
+                        for am in accounts_meta:
+                            ok_count = 0
+                            for _rel, p1 in am["pages"]:
+                                try:
+                                    derived = pbkdf2_fn(master, p1[:16], kdf_iter)
+                                    if verify_enc(derived, p1):
+                                        ok_count += 1
+                                except Exception:
+                                    continue
+                            if ok_count > 0:
+                                wxid_hit = 1 if (cfg_wxid and cfg_wxid == am["wxid"]) else 0
+                                matches.append({
+                                    "account": am["account"],
+                                    "wxid": am["wxid"] or cfg_wxid,
+                                    "bind_source": "cfg_master_key",
+                                    "master_key": master_hex,
+                                    "ok_count": ok_count,
+                                    "wxid_hit": wxid_hit,
+                                })
+
+            # 路径 B：cfg 返回 None 或全库校验失败时，回退至单 PID 的 Config.Cipher 内存扫描
+            if not matches and hasattr(WeChatDB, "_collect_key_candidates"):
                 try:
-                    master = bytes.fromhex(master_hex)
-                except ValueError:
-                    master = b""
-                if len(master) == 32:
+                    probe = WeChatDB.__new__(WeChatDB)
+                    probe.KDF_ITER = kdf_iter
+                    probe._db_files = list(all_db_files)
+                    fresh_seen: set = set()
+                    cands = probe._collect_key_candidates(pid, fresh_seen) or set()
+                except Exception:
+                    cands = set()
+                if cands:
                     for am in accounts_meta:
                         ok_count = 0
                         for _rel, p1 in am["pages"]:
-                            try:
-                                derived = pbkdf2_fn(master, p1[:16], kdf_iter)
-                                if verify_enc(derived, p1):
-                                    ok_count += 1
-                            except Exception:
-                                continue
+                            matched_db = False
+                            for item in cands:
+                                if not isinstance(item, (tuple, list)) or len(item) < 1:
+                                    continue
+                                cand = item[0]
+                                salt = item[1] if len(item) > 1 else None
+                                try:
+                                    if verify_enc(cand, p1):
+                                        matched_db = True
+                                        break
+                                    if salt and verify_enc(cand, p1, salt=salt):
+                                        matched_db = True
+                                        break
+                                except Exception:
+                                    continue
+                            if matched_db:
+                                ok_count += 1
                         if ok_count > 0:
-                            wxid_hit = 1 if (cfg_wxid and cfg_wxid == am["wxid"]) else 0
                             matches.append({
                                 "account": am["account"],
-                                "wxid": am["wxid"] or cfg_wxid,
-                                "bind_source": "cfg_master_key",
-                                "master_key": master_hex,
+                                "wxid": am["wxid"],
+                                "bind_source": "cipher_scan",
+                                "master_key": "",
                                 "ok_count": ok_count,
-                                "wxid_hit": wxid_hit,
+                                "wxid_hit": 0,
                             })
 
-        # 路径 B：cfg 返回 None 或全库校验失败时，回退至单 PID 的 Config.Cipher 内存扫描
-        if not matches and hasattr(WeChatDB, "_collect_key_candidates"):
-            try:
-                probe = WeChatDB.__new__(WeChatDB)
-                probe.KDF_ITER = kdf_iter
-                probe._db_files = list(all_db_files)
-                fresh_seen: set = set()
-                cands = probe._collect_key_candidates(pid, fresh_seen) or set()
-            except Exception:
-                cands = set()
-            if cands:
-                for am in accounts_meta:
-                    ok_count = 0
-                    for _rel, p1 in am["pages"]:
-                        matched_db = False
-                        for item in cands:
-                            if not isinstance(item, (tuple, list)) or len(item) < 1:
-                                continue
-                            cand = item[0]
-                            salt = item[1] if len(item) > 1 else None
-                            try:
-                                if verify_enc(cand, p1):
-                                    matched_db = True
-                                    break
-                                if salt and verify_enc(cand, p1, salt=salt):
-                                    matched_db = True
-                                    break
-                            except Exception:
-                                continue
-                        if matched_db:
-                            ok_count += 1
-                    if ok_count > 0:
-                        matches.append({
-                            "account": am["account"],
-                            "wxid": am["wxid"],
-                            "bind_source": "cipher_scan",
-                            "master_key": "",
-                            "ok_count": ok_count,
-                            "wxid_hit": 0,
-                        })
+            matches.sort(
+                key=lambda m: (-m["ok_count"], -m["wxid_hit"], m["account"])
+            )
+            pid_candidates[pid] = matches
 
-        matches.sort(
-            key=lambda m: (-m["ok_count"], -m["wxid_hit"], m["account"])
+        # 跨不同 PID 去重冲突解决：高分 PID 优先认领账号
+        pid_order = sorted(
+            [pid for pid in unique_pids if pid_candidates.get(pid)],
+            key=lambda p: (
+                -pid_candidates[p][0]["ok_count"],
+                -pid_candidates[p][0]["wxid_hit"],
+                p,
+            ),
         )
-        pid_candidates[pid] = matches
+        claimed_accounts: Set[str] = set()
+        pid_binding: Dict[int, Dict[str, Any]] = {}
+        norm_dir = os.path.normcase(os.path.abspath(resolved_dir))
+        for pid in pid_order:
+            chosen = None
+            for m in pid_candidates[pid]:
+                if m["account"] not in claimed_accounts:
+                    chosen = m
+                    break
+            if chosen is not None:
+                claimed_accounts.add(chosen["account"])
+                pid_binding[pid] = chosen
+                if chosen.get("master_key"):
+                    with _lock:
+                        prev_mk = _binding_master_keys.get(chosen["account"])
+                        _binding_master_keys[chosen["account"]] = chosen["master_key"]
+                        if prev_mk != chosen["master_key"]:
+                            _db_cache.pop((norm_dir, chosen["account"]), None)
 
-    # 跨不同 PID 去重冲突解决：高分 PID 优先认领账号
-    pid_order = sorted(
-        [pid for pid in unique_pids if pid_candidates.get(pid)],
-        key=lambda p: (
-            -pid_candidates[p][0]["ok_count"],
-            -pid_candidates[p][0]["wxid_hit"],
-            p,
-        ),
-    )
-    claimed_accounts: Set[str] = set()
-    pid_binding: Dict[int, Dict[str, Any]] = {}
-    for pid in pid_order:
-        chosen = None
-        for m in pid_candidates[pid]:
-            if m["account"] not in claimed_accounts:
-                chosen = m
-                break
-        if chosen is not None:
-            claimed_accounts.add(chosen["account"])
-            pid_binding[pid] = chosen
-            if chosen.get("master_key"):
-                with _lock:
-                    _binding_master_keys[chosen["account"]] = chosen["master_key"]
-
-    # 昵称补充（每个已绑定账号最多查一次，失败不阻断绑定）
-    nick_cache: Dict[str, str] = {}
-    for pid, chosen in pid_binding.items():
-        acct = chosen["account"]
-        if acct in nick_cache:
-            continue
-        nick = ""
-        try:
-            db = get_db(acct, db_dir=resolved_dir)
-            info = db.get_self_info() or {}
-            nick = str(info.get("nick_name") or info.get("remark") or "").strip()
-        except Exception:
-            nick = ""
-        nick_cache[acct] = nick
-
-    results: List[Dict[str, Any]] = []
-    for w in wins:
-        hwnd = int(w["hwnd"])
-        pid = int(w.get("pid") or 0)
-        title = str(w.get("title") or "")
-        chosen = pid_binding.get(pid)
-        if chosen:
+        # 昵称补充（每个已绑定账号最多查一次，失败不阻断绑定）
+        nick_cache: Dict[str, str] = {}
+        for pid, chosen in pid_binding.items():
             acct = chosen["account"]
-            results.append({
-                "hwnd": hwnd,
-                "pid": pid,
-                "title": title,
-                "account": acct,
-                "wxid": chosen["wxid"],
-                "nickname": nick_cache.get(acct, ""),
-                "bind_source": chosen["bind_source"],
-                "bound": True,
-            })
-        else:
-            results.append({
-                "hwnd": hwnd,
-                "pid": pid,
-                "title": title,
-                "account": None,
-                "wxid": None,
-                "nickname": "",
-                "bind_source": "none",
-                "bound": False,
-            })
-    if windows is None:
-        return _publish_and_return(results)
-    return results
+            if acct in nick_cache:
+                continue
+            nick = ""
+            try:
+                db = get_db(acct, db_dir=resolved_dir)
+                info = db.get_self_info() or {}
+                nick = str(info.get("nick_name") or info.get("remark") or "").strip()
+            except Exception:
+                nick = ""
+            nick_cache[acct] = nick
+
+        results: List[Dict[str, Any]] = []
+        for w in wins:
+            hwnd = int(w["hwnd"])
+            pid = int(w.get("pid") or 0)
+            title = str(w.get("title") or "")
+            chosen = pid_binding.get(pid)
+            if chosen:
+                acct = chosen["account"]
+                results.append({
+                    "hwnd": hwnd,
+                    "pid": pid,
+                    "title": title,
+                    "account": acct,
+                    "wxid": chosen["wxid"],
+                    "nickname": nick_cache.get(acct, ""),
+                    "bind_source": chosen["bind_source"],
+                    "bound": True,
+                })
+            else:
+                results.append({
+                    "hwnd": hwnd,
+                    "pid": pid,
+                    "title": title,
+                    "account": None,
+                    "wxid": None,
+                    "nickname": "",
+                    "bind_source": "none",
+                    "bound": False,
+                })
+        if windows is None:
+            return _publish_and_return(results)
+        return results
+    finally:
+        if inflight_registered:
+            with _BINDINGS_LOCK:
+                if _BINDINGS_INFLIGHT.get(cache_key) is inflight_ev:
+                    _BINDINGS_INFLIGHT.pop(cache_key, None)
+                _BINDINGS_INFLIGHT_VAL.pop(cache_key, None)
+            if inflight_ev is not None:
+                inflight_ev.set()
 
 
 def list_local_accounts(db_dir: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -642,7 +706,8 @@ def get_db(account: Optional[str] = None, db_dir: Optional[str] = None):
                 )
         else:
             db = WeChatDB(db_dir=resolved_dir)
-        _db_cache[cache_key] = db
+        if not getattr(db, "unkeyed", None):
+            _db_cache[cache_key] = db
         return db
 
 
@@ -650,6 +715,11 @@ def clear_cache() -> None:
     with _lock:
         _db_cache.clear()
         _binding_master_keys.clear()
+    with _BINDINGS_LOCK:
+        _BINDINGS_CACHE["key"] = None
+        _BINDINGS_CACHE["at"] = 0.0
+        _BINDINGS_CACHE["value"] = None
+        _BINDINGS_INFLIGHT_VAL.clear()
     try:
         wxdir.clear_cache()
     except Exception:
@@ -673,7 +743,7 @@ def list_groups(account: Optional[str] = None, with_members: bool = False) -> Li
 
 
 def list_friends(account: Optional[str] = None, limit: int = 0) -> List[Dict[str, Any]]:
-    """列出该账号的全部好友（local_type=3，已排除群/公众号/企微/系统号）。"""
+    """列出该账号的全部好友（local_type=1，已排除群/公众号/企微/系统号）。"""
     db = get_db(account)
     conn = db._contact_conn()
     if conn is None:

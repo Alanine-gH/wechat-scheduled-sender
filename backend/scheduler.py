@@ -18,6 +18,7 @@ import datetime as _dt
 import json
 import os
 import random
+import threading
 from typing import Any, Dict, List, Optional
 
 WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -27,6 +28,8 @@ DEFAULT_HOOK_DELAY_MIN = 30.0     # 方案：文案发出 30 分钟后补钩子
 DEFAULT_WEEKLY_CAP = 0            # 每群每周投放上限；0 = 不限
 
 STATE_FILE = "schedule_state.json"
+
+_state_lock = threading.RLock()
 
 
 # ---------------------------------------------------------------------------
@@ -196,21 +199,23 @@ def _state_path(data_dir: str) -> str:
 
 
 def load_state(data_dir: str) -> Dict[str, Any]:
-    try:
-        with open(_state_path(data_dir), "r", encoding="utf-8") as f:
-            return json.load(f) or {}
-    except Exception:
-        return {}
+    with _state_lock:
+        try:
+            with open(_state_path(data_dir), "r", encoding="utf-8") as f:
+                return json.load(f) or {}
+        except Exception:
+            return {}
 
 
 def save_state(data_dir: str, state: Dict[str, Any]) -> bool:
-    try:
-        os.makedirs(data_dir, exist_ok=True)
-        with open(_state_path(data_dir), "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-        return True
-    except Exception:
-        return False
+    with _state_lock:
+        try:
+            os.makedirs(data_dir, exist_ok=True)
+            with open(_state_path(data_dir), "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+            return True
+        except Exception:
+            return False
 
 
 def week_key(date: Optional[_dt.date] = None) -> str:
@@ -286,38 +291,41 @@ def record_sent(target: str, data_dir: str,
     """
     if kind != "main":
         return
-    state = load_state(data_dir)
-    wk, dk = week_key(date), day_key(date)
-    weekly = state.setdefault("weekly", {})
-    daily = state.setdefault("daily", {})
-    bucket_w = weekly.setdefault(wk, {})
-    bucket_d = daily.setdefault(dk, {})
-    bucket_w[target] = int(bucket_w.get(target) or 0) + 1
-    bucket_d[target] = int(bucket_d.get(target) or 0) + 1
-    # 各自只保留最近 8 个桶，避免文件无限膨胀
-    for box in (weekly, daily):
-        if len(box) > 8:
-            for k in sorted(box.keys())[:-8]:
-                box.pop(k, None)
-    save_state(data_dir, state)
+    with _state_lock:
+        state = load_state(data_dir)
+        wk, dk = week_key(date), day_key(date)
+        weekly = state.setdefault("weekly", {})
+        daily = state.setdefault("daily", {})
+        bucket_w = weekly.setdefault(wk, {})
+        bucket_d = daily.setdefault(dk, {})
+        bucket_w[target] = int(bucket_w.get(target) or 0) + 1
+        bucket_d[target] = int(bucket_d.get(target) or 0) + 1
+        # 各自只保留最近 8 个桶，避免文件无限膨胀
+        for box in (weekly, daily):
+            if len(box) > 8:
+                for k in sorted(box.keys())[:-8]:
+                    box.pop(k, None)
+        save_state(data_dir, state)
 
 
 def cap_report(targets: List[str], data_dir: str,
                date: Optional[_dt.date] = None) -> Dict[str, Any]:
     """本周/今日已发次数。"""
-    state = load_state(data_dir)
-    wk, dk = week_key(date), day_key(date)
-    return {
-        "week": wk,
-        "day": dk,
-        "weekly": {t: int((((state.get("weekly") or {}).get(wk)) or {}).get(t) or 0)
-                   for t in targets},
-        "daily": {t: int((((state.get("daily") or {}).get(dk)) or {}).get(t) or 0)
-                  for t in targets},
-    }
+    with _state_lock:
+        state = load_state(data_dir)
+        wk, dk = week_key(date), day_key(date)
+        return {
+            "week": wk,
+            "day": dk,
+            "weekly": {t: int((((state.get("weekly") or {}).get(wk)) or {}).get(t) or 0)
+                       for t in targets},
+            "daily": {t: int((((state.get("daily") or {}).get(dk)) or {}).get(t) or 0)
+                      for t in targets},
+        }
 
 
 def reset_day(data_dir: str, date: Optional[_dt.date] = None) -> None:
-    state = load_state(data_dir)
-    (state.get("daily") or {}).pop(day_key(date), None)
-    save_state(data_dir, state)
+    with _state_lock:
+        state = load_state(data_dir)
+        (state.get("daily") or {}).pop(day_key(date), None)
+        save_state(data_dir, state)

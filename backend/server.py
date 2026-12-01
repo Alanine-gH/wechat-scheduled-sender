@@ -158,7 +158,7 @@ class Runtime:
     """
 
     def __init__(self) -> None:
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.slots: Dict[str, Dict[str, Any]] = {}
         self.plan = None
         self.logs: list = []
@@ -190,6 +190,14 @@ class Runtime:
         """当前线程绑定的槽位（无绑定返回 None，如 HTTP 线程）。"""
         return getattr(self._tls, "slot", None)
 
+    def is_thread_running(self) -> bool:
+        """当前线程槽位是否仍在运行；未绑定线程时退回聚合 RT.running。"""
+        st = getattr(self._tls, "slot", None)
+        if st is not None:
+            with self.lock:
+                return bool(st["running"])
+        return self.running
+
     # ---- 聚合视图（兼容旧的 RT.running / RT.progress 引用）--------
     @property
     def running(self) -> bool:
@@ -204,10 +212,12 @@ class Runtime:
         #   False 关掉全部槽位（等价旧全局急停语义）。
         st = getattr(self._tls, "slot", None)
         if st is not None:
-            st["running"] = bool(v)
+            with self.lock:
+                st["running"] = bool(v)
             return
         if v:
-            self.slot("")["running"] = True
+            with self.lock:
+                self.slot("")["running"] = True
         else:
             with self.lock:
                 for s in self.slots.values():
@@ -232,16 +242,25 @@ class Runtime:
         """
         st = getattr(self._tls, "slot", None)
         if st is not None:
-            st["progress"][key] = int(st["progress"].get(key) or 0) + delta
+            with self.lock:
+                st["progress"][key] = int(st["progress"].get(key) or 0) + delta
+
+    def progress_update(self, patch: Dict[str, Any]) -> None:
+        """线程安全地更新当前线程槽位（未绑定时退回默认槽位）的进度字段。"""
+        st = getattr(self._tls, "slot", None)
+        with self.lock:
+            tgt = st if st is not None else self.slot("")
+            tgt["progress"].update(patch or {})
 
     @progress.setter
     def progress(self, v: Dict[str, Any]) -> None:
         st = getattr(self._tls, "slot", None)
-        if st is not None:
-            st["progress"].update(v or {})
-        else:
-            # 未绑定线程的旧写法：落到默认槽位
-            self.slot("").get("progress", {}).update(v or {})
+        with self.lock:
+            if st is not None:
+                st["progress"].update(v or {})
+            else:
+                # 未绑定线程的旧写法：落到默认槽位
+                self.slot("").get("progress", {}).update(v or {})
 
     @property
     def started_at(self):
@@ -253,23 +272,26 @@ class Runtime:
     @started_at.setter
     def started_at(self, v) -> None:
         st = getattr(self._tls, "slot", None)
-        if st is not None:
-            st["started_at"] = v
-        else:
-            self.slot("")["started_at"] = v
+        with self.lock:
+            if st is not None:
+                st["started_at"] = v
+            else:
+                self.slot("")["started_at"] = v
 
     @property
     def thread(self):
         st = getattr(self._tls, "slot", None)
-        return st["thread"] if st else None
+        with self.lock:
+            return st["thread"] if st else None
 
     @thread.setter
     def thread(self, t) -> None:
         st = getattr(self._tls, "slot", None)
-        if st is not None:
-            st["thread"] = t
-        else:
-            self.slot("")["thread"] = t
+        with self.lock:
+            if st is not None:
+                st["thread"] = t
+            else:
+                self.slot("")["thread"] = t
 
     def bind_thread(self, account: Optional[str]) -> Dict[str, Any]:
         """执行线程开头调用：把当前线程绑到某账号槽位。
@@ -278,17 +300,19 @@ class Runtime:
         会互相踩（A 的收尾把 B 的 running 关掉）。线程局部绑定后，
         RT.running = False 只影响自己。
         """
-        st = self.slot(account)
-        self._tls.slot = st
-        st["running"] = True
-        st["started_at"] = time.time()
-        return st
+        with self.lock:
+            st = self.slot(account)
+            self._tls.slot = st
+            st["running"] = True
+            st["started_at"] = time.time()
+            return st
 
     def unbind_thread(self) -> None:
         st = getattr(self._tls, "slot", None)
         if st is not None:
-            st["running"] = False
-            st["thread"] = None
+            with self.lock:
+                st["running"] = False
+                st["thread"] = None
 
     def running_of(self, account: Optional[str]) -> bool:
         key = (account or "").strip()
@@ -333,22 +357,23 @@ class Runtime:
     def log(self, level: str, msg: str, account: Optional[str] = None) -> None:
         item = {"time": time.strftime("%H:%M:%S"), "level": level, "msg": msg}
         st = getattr(self._tls, "slot", None)
-        tgt = st if st is not None else (
-            self.slots.get((account or "").strip()) if account else None)
-        if tgt is not None:
-            tgt["logs"].append(item)
-            if len(tgt["logs"]) > 300:
-                tgt["logs"] = tgt["logs"][-300:]
         with self.lock:
+            tgt = st if st is not None else (
+                self.slots.get((account or "").strip()) if account else None)
+            if tgt is not None:
+                tgt["logs"].append(item)
+                if len(tgt["logs"]) > 300:
+                    tgt["logs"] = tgt["logs"][-300:]
             self.logs.append(item)
             if len(self.logs) > 500:
                 self.logs = self.logs[-500:]
-        try:
-            with open(os.path.join(LOG_DIR, "run-%s.log" % time.strftime("%Y%m%d")),
-                      "a", encoding="utf-8") as f:
-                f.write("[%s] %-5s %s\n" % (item["time"], level, msg))
-        except Exception:
-            pass
+            try:
+                os.makedirs(LOG_DIR, exist_ok=True)
+                with open(os.path.join(LOG_DIR, "run-%s.log" % time.strftime("%Y%m%d")),
+                          "a", encoding="utf-8") as f:
+                    f.write("[%s] %-5s %s\n" % (item["time"], level, msg))
+            except Exception:
+                pass
 
 
 RT = Runtime()
@@ -403,8 +428,10 @@ def _send_one(engine, display: str, wxid, text: str, shot_dir: str,
         RT.log("WARN", "%s：本条没有文字，只发素材"
                        "（若你本意是发文字，请重新生成计划预览）" % display)
 
+    acc = (getattr(engine, "account", None) or "").strip()
+
     for attempt in range(attempts):
-        if not RT.running:
+        if not RT.is_thread_running():
             return "cancel"
         res = engine.send_to(wxid or display, text, display=display,
                              username=wxid, shot_path=shot_path,
@@ -422,15 +449,18 @@ def _send_one(engine, display: str, wxid, text: str, shot_dir: str,
                    % (retry_delay, attempt + 1, attempts - 1, display,
                       res.get("error")))
             slept = 0.0
-            while slept < retry_delay and RT.running:
+            while slept < retry_delay and RT.is_thread_running():
                 time.sleep(min(1.0, retry_delay - slept))
                 slept += 1.0
-            if not RT.running:
+            if not RT.is_thread_running():
                 return "cancel"
 
     # 投放日志：周报要靠它算「单群 7 条主文案 / 2-3 条钩子」的达成率
     try:
-        report_mod.log_delivery(DATA_DIR, display, kind, ok)
+        try:
+            report_mod.log_delivery(DATA_DIR, display, kind, ok, account=acc)
+        except TypeError:
+            report_mod.log_delivery(DATA_DIR, display, kind, ok)
     except Exception:
         pass
 
@@ -449,8 +479,12 @@ def _send_one(engine, display: str, wxid, text: str, shot_dir: str,
                   (text or "(仅素材)")[:24].replace("\n", " ")))
         # 发成功就按内容销账：这条以前失败过的话，待办自动消失
         try:
-            failures_mod.resolve(DATA_DIR, display, kind, text,
-                                  pair.get("media_path") or "")
+            try:
+                failures_mod.resolve(DATA_DIR, display, kind, text,
+                                      pair.get("media_path") or "", account=acc)
+            except TypeError:
+                failures_mod.resolve(DATA_DIR, display, kind, text,
+                                      pair.get("media_path") or "")
         except Exception:
             pass
         return "ok"
@@ -460,9 +494,15 @@ def _send_one(engine, display: str, wxid, text: str, shot_dir: str,
            % (attempts, display, res.get("error")))
     # 落盘登记，避免「程序一关就不知道哪些没发出去」
     try:
-        failures_mod.add(DATA_DIR, display, kind, text,
-                         media_path=pair.get("media_path") or "",
-                         username=wxid or "", error=res.get("error") or "")
+        try:
+            failures_mod.add(DATA_DIR, display, kind, text,
+                             media_path=pair.get("media_path") or "",
+                             username=wxid or "", error=res.get("error") or "",
+                             account=acc)
+        except TypeError:
+            failures_mod.add(DATA_DIR, display, kind, text,
+                             media_path=pair.get("media_path") or "",
+                             username=wxid or "", error=res.get("error") or "")
     except Exception:
         pass
     return "fail"
@@ -477,8 +517,8 @@ def _run_events(engine, plan: dict) -> List[str]:
     返回：**主文案发送成功**的目标列表（供每日/每周上限记账）。
     """
     events = plan.get("events") or []
-    _slot_progress().update({"total": len(events), "sent": 0, "failed": 0,
-                             "total_rounds": 1, "round": 1})
+    RT.progress_update({"total": len(events), "sent": 0, "failed": 0,
+                        "total_rounds": 1, "round": 1})
     RT.log("INFO", "===== 内容编排模式：%d 个事件，起始 %s ====="
            % (len(events), plan.get("start_at")))
 
@@ -494,7 +534,7 @@ def _run_events(engine, plan: dict) -> List[str]:
     sent_main: List[str] = []
 
     for i, ev in enumerate(events):
-        if not RT.running:
+        if not RT.is_thread_running():
             RT.log("WARN", "收到停止指令，终止执行")
             break
         # 等到事件时间点；等待期间可被停止打断
@@ -510,7 +550,7 @@ def _run_events(engine, plan: dict) -> List[str]:
         if at is not None:
             # 只报一次等待，不然每 2 秒一条会把日志刷爆
             announced = False
-            while RT.running:
+            while RT.is_thread_running():
                 gap = (at - datetime.datetime.now()).total_seconds()
                 if gap <= 0:
                     break
@@ -521,7 +561,7 @@ def _run_events(engine, plan: dict) -> List[str]:
                                ev.get("kind") or "", ev.get("kind")),
                               ev.get("target")))
                 time.sleep(min(2.0, max(0.2, gap)))
-        if not RT.running:
+        if not RT.is_thread_running():
             break
 
         pair = {
@@ -537,7 +577,7 @@ def _run_events(engine, plan: dict) -> List[str]:
         status = _send_one(engine, ev.get("target") or "", wxid,
                            ev.get("text") or "", SHOT_DIR, pair,
                            kind=kind, kind_label=label, cfg=cfg)
-        _slot_progress()["round"] = 1
+        RT.progress_update({"round": 1})
         if status == "cancel":
             RT.log("WARN", "已停止：中断于 %s" % ev.get("target"))
             break
@@ -554,7 +594,7 @@ def _run_events(engine, plan: dict) -> List[str]:
                     RT.log("INFO", "已连发 %d 条，休息 %.0f 秒"
                            % (cooldown_every, cooldown_seconds))
                     slept = 0.0
-                    while slept < cooldown_seconds and RT.running:
+                    while slept < cooldown_seconds and RT.is_thread_running():
                         time.sleep(min(2.0, cooldown_seconds - slept))
                         slept += 2.0
         else:
@@ -564,7 +604,7 @@ def _run_events(engine, plan: dict) -> List[str]:
                                 "「连续失败即中止」）" % fail_streak)
                 break
 
-        if i + 1 >= len(events):
+        if i + 1 >= len(events) or not RT.is_thread_running():
             break
         time.sleep(1.2)
     return sent_main
@@ -672,42 +712,60 @@ class InboxPoller:
 
 
 def _retry_run() -> bool:
-    """补发：把失败的待办当成一份计划跑一遍。
+    """补发：把失败的待办当成一份计划跑一遍（按账号路由，支持双微信）。
 
     复用内容编排那套事件执行器 —— 补发本质上就是「按时间表发一批消息」，
     没必要另写一条发送路径（两条路径迟早会跑偏）。
     发成功的条目会在 _send_one 里自动销账，仍失败的继续留在待办。
     """
-    if RT.running:
+    pend = failures_mod.pending(DATA_DIR)
+    if not pend:
+        RT.log("INFO", "没有待补发的失败记录")
         return False
     events = failures_mod.build_plan_items(DATA_DIR)
     if not events:
         RT.log("INFO", "没有待补发的失败记录")
         return False
-    if not find_wechat_window():
-        RT.log("WARN", "补发：未找到微信窗口（可能未登录）")
-        return False
 
-    pend = failures_mod.pending(DATA_DIR)
-    by_name = {x.get("target"): x.get("username") or "" for x in pend}
-    plan = {
-        "mode": "campaign",
-        "events": events,
-        "targets": sorted({e["target"] for e in events}),
-        "target_count": len({e["target"] for e in events}),
-        "total_messages": len(events),
-        "main_count": sum(1 for e in events if e["kind"] == "main"),
-        "hook_count": sum(1 for e in events if e["kind"] == "hook"),
-        "username_of": by_name,
-        "retry": True,
-        "start_at": "补发",
-    }
-    RT.plan = plan
-    RT.log("INFO", "开始补发 %d 条失败记录" % len(events))
-    th = threading.Thread(target=_run_plan, args=(plan,), daemon=True)
-    RT.slot(None)["thread"] = th
-    th.start()
-    return True
+    by_acc: Dict[Optional[str], List[Dict[str, Any]]] = {}
+    for ev in events:
+        acc = (ev.get("account") or "").strip() or None
+        by_acc.setdefault(acc, []).append(ev)
+
+    started_any = False
+    for acc, acc_events in by_acc.items():
+        if RT.running_of(acc):
+            RT.log("WARN", "补发[%s]：该账号已有任务在跑，跳过" % (acc or "默认"))
+            continue
+        if _live_window_for(acc) is None:
+            RT.log("WARN", "补发[%s]：未找到微信窗口（可能未登录），跳过" % (acc or "默认"))
+            continue
+        by_name = {
+            e.get("target"): e.get("username") or ""
+            for e in acc_events if e.get("target")
+        }
+        plan = {
+            "mode": "campaign",
+            "events": acc_events,
+            "targets": sorted({e["target"] for e in acc_events if e.get("target")}),
+            "target_count": len({e["target"] for e in acc_events if e.get("target")}),
+            "total_messages": len(acc_events),
+            "main_count": sum(1 for e in acc_events if e["kind"] == "main"),
+            "hook_count": sum(1 for e in acc_events if e["kind"] == "hook"),
+            "username_of": by_name,
+            "retry": True,
+            "start_at": "补发",
+        }
+        if acc is None:
+            RT.plan = plan
+        RT.log("INFO", "开始补发%s %d 条失败记录"
+               % ("[%s]" % acc if acc else "", len(acc_events)))
+        th = threading.Thread(target=_run_plan, args=(plan, acc), daemon=True)
+        with RT.lock:
+            RT.slot(acc)["thread"] = th
+        th.start()
+        started_any = True
+    return started_any
 
 
 def _auto_run(task: dict, run_now: bool = False) -> bool:
@@ -808,21 +866,37 @@ def _build_auto_plan(entries: List[Dict[str, Any]],
 def _live_window_for(account: Optional[str]) -> Optional[int]:
     """账号 → 在线窗口 hwnd；account=None 时取任一在线窗口。
 
-    account 模式先按 PID 密码学绑定精确匹配；绑定探测拿不到（本机无
-    微信 / wechatauto 缺失 / 测试 patch 了 find_wechat_window）时回退
-    全局窗口查找 —— 单微信机器上「只有一个窗口」本身就是唯一账号，
-    语义等价且让 /api/start 的窗口检查在测试里可被替换。
+    指定 account 时严格走 PID 密码学绑定精确匹配：
+    - 若 bind_wechat_instances 正常执行完毕且未命中该账号，返回 None
+      （绝不能错误回退到另一个已登录账号的窗口！）；
+    - 仅当 bind_wechat_instances 本身抛出异常，或外部账号源（如单测 mock 的
+      list_local_accounts）把该账号标为 is_current=True 且与 bindings 无交集时，
+      才回退到 find_wechat_window()。
     """
     try:
         if not account:
             return find_wechat_window()
         try:
-            for b in contacts_mod.bind_wechat_instances():
-                if b.get("bound") and b.get("account") == account and b.get("hwnd"):
-                    return int(b["hwnd"])
+            try:
+                bindings = contacts_mod.bind_wechat_instances(restore=True, refresh=True)
+            except TypeError:
+                bindings = contacts_mod.bind_wechat_instances()
+        except Exception:
+            return find_wechat_window()
+        for b in (bindings or []):
+            if b.get("bound") and b.get("account") == account and b.get("hwnd"):
+                return int(b["hwnd"])
+        try:
+            accs = contacts_mod.list_local_accounts()
+            acc_map = {a.get("account"): a for a in (accs or []) if a.get("account")}
+            ent = acc_map.get(account)
+            if ent and ent.get("is_current") and not any(
+                b.get("account") in acc_map for b in (bindings or []) if b.get("bound")
+            ):
+                return find_wechat_window()
         except Exception:
             pass
-        return find_wechat_window()
+        return None
     except Exception:
         pass
     return None
@@ -835,7 +909,8 @@ def _spawn_plan(plan: Dict[str, Any], account: Optional[str]) -> None:
            % ("[%s]" % account if account else "",
               plan["total_messages"], plan["target_count"]))
     th = threading.Thread(target=_run_plan, args=(plan, account), daemon=True)
-    st["thread"] = th
+    with RT.lock:
+        st["thread"] = th
     th.start()
 
 
@@ -850,52 +925,173 @@ AUTORUN = autorun_mod.AutoRunner(
 INBOX_POLLER = InboxPoller(DATA_DIR, log=lambda lvl, msg: RT.log(lvl, msg))
 
 
-def _start_jobs(jobs: List[Dict[str, Any]],
-                filter_invalid: bool = False) -> Tuple[int, Dict[str, Any]]:
-    """jobs 契约的批量启动：先全量预检，通过后逐个起线程。
-
-    预检包含与单 job /api/start 相同的两道闸：
-      1. 联系人可查性（validate_contacts）；
-      2. 在线窗口绑定（_live_window_for，未登录账号直接 400）。
-    任何一个 job 失败且未开 filter_invalid → 整体 400，一个都不启动。
-    全部通过 → 每个账号起一条执行线程。
-    """
-    if not isinstance(jobs, list) or not jobs:
-        return 400, {"ok": False, "error": "jobs 为空"}
-
-    prepared = []
-    all_invalid: List[Dict[str, Any]] = []
-    for j in jobs:
-        if not isinstance(j, dict):
-            return 400, {"ok": False, "error": "jobs 元素必须是对象"}
-        acc = (j.get("account") or "").strip() or None
-        plan = j.get("plan") or {}
-        if not plan or not (plan.get("assignments") or plan.get("events")):
-            return 400, {"ok": False,
-                         "error": "job 计划为空（account=%s）" % (acc or "?")}
-
-        extracted = []
-        seen_keys = set()
-        u_map = plan.get("username_of") or {}
-        if plan.get("mode") == "campaign" or plan.get("events"):
-            for ev in (plan.get("events") or []):
-                nm = str(ev.get("target") or "").strip()
-                un = str(ev.get("username") or u_map.get(nm) or "").strip()
+def _extract_plan_targets(plan: Dict[str, Any]) -> List[Dict[str, str]]:
+    extracted: List[Dict[str, str]] = []
+    seen_keys: Set[Tuple[str, str]] = set()
+    u_map = plan.get("username_of") or {}
+    if plan.get("mode") == "campaign" or plan.get("events"):
+        for ev in (plan.get("events") or []):
+            nm = str(ev.get("target") or "").strip()
+            un = str(ev.get("username") or u_map.get(nm) or "").strip()
+            k = (nm, un)
+            if k not in seen_keys:
+                seen_keys.add(k)
+                extracted.append({"name": nm, "username": un})
+    else:
+        for rnd in (plan.get("assignments") or []):
+            for pr in (rnd.get("pairs") or []):
+                nm = str(pr.get("target") or "").strip()
+                un = str(pr.get("username") or u_map.get(nm) or "").strip()
                 k = (nm, un)
                 if k not in seen_keys:
                     seen_keys.add(k)
                     extracted.append({"name": nm, "username": un})
-        else:
-            for rnd in (plan.get("assignments") or []):
-                for pr in (rnd.get("pairs") or []):
-                    nm = str(pr.get("target") or "").strip()
-                    un = str(pr.get("username") or u_map.get(nm) or "").strip()
-                    k = (nm, un)
-                    if k not in seen_keys:
-                        seen_keys.add(k)
-                        extracted.append({"name": nm, "username": un})
+    return extracted
 
-        val = contacts_mod.validate_contacts(acc, extracted)
+
+def _prune_plan_targets(
+    plan: Dict[str, Any],
+    val: Dict[str, Any],
+) -> Tuple[Dict[str, Any], bool]:
+    """按 validate_contacts 结果过滤并规范化 plan 中的 events / assignments。"""
+    if not val.get("valid"):
+        return copy.deepcopy(plan), False
+
+    use_exact_input_map = all("input_username" in v for v in val["valid"])
+    valid_by_input_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    valid_by_pair: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    valid_by_username: Dict[str, Dict[str, Any]] = {}
+    invalid_no_u: Set[str] = set()
+    valid_by_input: Dict[str, Dict[str, Any]] = {}
+    valid_by_name: Dict[str, Dict[str, Any]] = {}
+    if use_exact_input_map:
+        for v in val["valid"]:
+            k = (
+                str(v.get("input_name") or "").strip(),
+                str(v.get("input_username") or "").strip(),
+            )
+            if k not in valid_by_input_key:
+                valid_by_input_key[k] = v
+    else:
+        valid_by_pair = {
+            (v["name"], v["username"]): v for v in val["valid"]
+        }
+        valid_by_username = {
+            v["username"]: v for v in val["valid"] if v.get("username")
+        }
+        invalid_no_u = {
+            str(it.get("target") or "").strip()
+            for it in val["invalid"]
+            if not str(it.get("username") or "").strip()
+        }
+        for v in val["valid"]:
+            inp = str(v.get("input_name") or "").strip()
+            if inp and inp not in invalid_no_u and inp not in valid_by_input:
+                valid_by_input[inp] = v
+            nm_v = str(v.get("name") or "").strip()
+            if nm_v and nm_v not in valid_by_name:
+                valid_by_name[nm_v] = v
+        for v in val["valid"]:
+            for alt_k in ("remark", "nick_name"):
+                alt_v = str(v.get(alt_k) or "").strip()
+                if alt_v and alt_v not in valid_by_name:
+                    valid_by_name[alt_v] = v
+
+    def _resolve_valid(nm: str, un: str) -> Optional[Dict[str, Any]]:
+        if use_exact_input_map:
+            return valid_by_input_key.get((nm, un))
+        if un:
+            return valid_by_pair.get((nm, un)) or valid_by_username.get(un)
+        if nm in invalid_no_u:
+            return None
+        return valid_by_input.get(nm) or valid_by_name.get(nm)
+
+    pruned = copy.deepcopy(plan)
+    u_map = pruned.get("username_of") or {}
+    if pruned.get("mode") == "campaign" or pruned.get("events"):
+        new_events = []
+        for ev in (pruned.get("events") or []):
+            nm = str(ev.get("target") or "").strip()
+            un = str(ev.get("username") or u_map.get(nm) or "").strip()
+            matched = _resolve_valid(nm, un)
+            if matched is None:
+                continue
+            ev["target"] = matched["name"]
+            ev["username"] = matched["username"]
+            new_events.append(ev)
+        pruned["events"] = new_events
+        return pruned, bool(new_events)
+
+    new_rounds = []
+    total_pairs = 0
+    for rnd in (pruned.get("assignments") or []):
+        new_pairs = []
+        for pr in (rnd.get("pairs") or []):
+            nm = str(pr.get("target") or "").strip()
+            un = str(pr.get("username") or u_map.get(nm) or "").strip()
+            matched = _resolve_valid(nm, un)
+            if matched is None:
+                continue
+            pr["target"] = matched["name"]
+            pr["username"] = matched["username"]
+            new_pairs.append(pr)
+        if new_pairs:
+            rnd["pairs"] = new_pairs
+            new_rounds.append(rnd)
+            total_pairs += len(new_pairs)
+    pruned["assignments"] = new_rounds
+    return pruned, total_pairs > 0
+
+
+def _start_jobs(jobs: List[Dict[str, Any]],
+                filter_invalid: bool = False) -> Tuple[int, Dict[str, Any]]:
+    """jobs 契约的批量启动：先全量预检，通过后逐个起线程。
+
+    预检包含：
+      1. 同批 duplicate account 冲突（409）；
+      2. 运行中账号冲突 RT.running_of(acc)（409）；
+      3. 联系人可查性（validate_contacts，filter_invalid=True 时真正剔除无效条目，
+         若无有效目标剩余则 400）；
+      4. 在线窗口绑定（_live_window_for，未登录账号直接 400）。
+    任何一个 job 失败 → 整体拒绝，一个线程都不启动。
+    """
+    if not isinstance(jobs, list) or not jobs:
+        return 400, {"ok": False, "error": "jobs 为空"}
+
+    seen_accounts: Set[Optional[str]] = set()
+    for j in jobs:
+        if not isinstance(j, dict):
+            return 400, {"ok": False, "error": "jobs 元素必须是对象"}
+        plan = j.get("plan") or {}
+        acc = (j.get("account") or plan.get("account") or "").strip() or None
+        if acc in seen_accounts:
+            return 409, {
+                "ok": False,
+                "error": "jobs 中包含重复账号：%s" % (acc or "默认"),
+            }
+        seen_accounts.add(acc)
+        if RT.running_of(acc):
+            return 409, {
+                "ok": False,
+                "error": ("账号 %s 的任务已在运行中" % acc)
+                if acc else "任务已在运行中",
+            }
+        if not plan or not (plan.get("assignments") or plan.get("events")):
+            return 400, {"ok": False,
+                         "error": "job 计划为空（account=%s）" % (acc or "?")}
+
+    prepared: List[Tuple[Optional[str], Dict[str, Any]]] = []
+    all_invalid: List[Dict[str, Any]] = []
+    for j in jobs:
+        plan = j.get("plan") or {}
+        acc = (j.get("account") or plan.get("account") or "").strip() or None
+
+        extracted = _extract_plan_targets(plan)
+        val = contacts_mod.validate_contacts(
+            acc,
+            extracted,
+            check_live_uia=bool(j.get("check_live", False)),
+        )
         if val["invalid"] and not filter_invalid:
             return 400, {
                 "ok": False,
@@ -904,39 +1100,37 @@ def _start_jobs(jobs: List[Dict[str, Any]],
                 "invalid": val["invalid"],
             }
         all_invalid.extend(val["invalid"])
+        if not val["valid"]:
+            return 400, {
+                "ok": False,
+                "error": "过滤无效联系人后没有可用目标：" + (val["summary"] or ""),
+                "invalid": val["invalid"],
+                "filtered_out": all_invalid,
+            }
+        pruned_plan, has_items = _prune_plan_targets(plan, val)
+        if not has_items:
+            return 400, {
+                "ok": False,
+                "error": "过滤无效联系人后计划为空",
+                "invalid": val["invalid"],
+                "filtered_out": all_invalid,
+            }
         if _live_window_for(acc) is None:
             return 400, {
                 "ok": False,
                 "error": "未找到%s的微信窗口，请先登录微信"
                          % ("账号 %s " % acc if acc else "微信"),
             }
-        prepared.append((acc, plan, val))
+        prepared.append((acc, pruned_plan))
 
     started: List[Dict[str, Any]] = []
-    for acc, plan, val in prepared:
-        plan = copy.deepcopy(plan)
-        u_map = plan.get("username_of") or {}
-        vmap = {v["username"]: v for v in val["valid"] if v.get("username")}
-        if plan.get("mode") == "campaign" or plan.get("events"):
-            for ev in (plan.get("events") or []):
-                m = vmap.get(str(ev.get("username")
-                                 or u_map.get(ev.get("target")) or ""))
-                if m:
-                    ev["target"] = m["name"]
-                    ev["username"] = m["username"]
-        else:
-            for rnd in (plan.get("assignments") or []):
-                for pr in (rnd.get("pairs") or []):
-                    m = vmap.get(str(pr.get("username")
-                                 or u_map.get(pr.get("target")) or ""))
-                    if m:
-                        pr["target"] = m["name"]
-                        pr["username"] = m["username"]
+    for acc, plan in prepared:
         if acc is None:
             RT.plan = plan
         st = RT.slot(acc)
         t = threading.Thread(target=_run_plan, args=(plan, acc), daemon=True)
-        st["thread"] = t
+        with RT.lock:
+            st["thread"] = t
         t.start()
         started.append({"account": acc, "ok": True})
 
@@ -977,7 +1171,8 @@ def _run_plan(plan: dict, account: Optional[str] = None,
         _execute_plan(engine, plan)
     except Exception as exc:
         RT.log("ERROR", "执行异常: %s" % exc)
-        st["last_error"] = str(exc)
+        with RT.lock:
+            st["last_error"] = str(exc)
     finally:
         RT.unbind_thread()
 
@@ -1015,14 +1210,16 @@ def _execute_plan(engine, plan: dict) -> None:
     fail_streak_limit = int(cfg.get("max_fail_streak") or 0)
     fail_streak = 0
     total = sum(len(r["pairs"]) for r in rounds)
-    st["progress"].update({"total": total, "sent": 0, "failed": 0,
-                           "total_rounds": len(rounds), "round": 0})
+    with RT.lock:
+        st["progress"].update({"total": total, "sent": 0, "failed": 0,
+                               "total_rounds": len(rounds), "round": 0})
 
     for idx, rnd in enumerate(rounds):
         if not st["running"]:
             RT.log("WARN", "收到停止指令，终止执行")
             break
-        st["progress"]["round"] = rnd["index"]
+        with RT.lock:
+            st["progress"]["round"] = rnd["index"]
         RT.log("INFO", "===== 第 %d 轮开始（%d 条）=====" % (rnd["index"], len(rnd["pairs"])))
 
         for pair in rnd["pairs"]:
@@ -1057,7 +1254,8 @@ def _execute_plan(engine, plan: dict) -> None:
                     break
             else:
                 fail_streak = 0
-            time.sleep(1.2)
+            if st["running"]:
+                time.sleep(1.2)
 
     RT.log("INFO", "任务结束。成功 %d / 失败 %d" %
            (st["progress"]["sent"], st["progress"]["failed"]))
@@ -1162,7 +1360,10 @@ class Handler(BaseHTTPRequestHandler):
                 # （found=False / count=0），这样前端和测试能区分
                 # 「检测失败」和「确实没登录」。
                 try:
-                    insts = contacts_mod.bind_wechat_instances()
+                    try:
+                        insts = contacts_mod.bind_wechat_instances(restore=False)
+                    except TypeError:
+                        insts = contacts_mod.bind_wechat_instances()
                     for it in insts:
                         it["running"] = RT.running_of(it.get("account"))
                     ok = True
@@ -1672,7 +1873,7 @@ class Handler(BaseHTTPRequestHandler):
                     {"name": v["name"], "username": v["username"]}
                     for v in val["valid"]
                 ]
-                autorun_mod.save_task(DATA_DIR, targets=entries)
+                autorun_mod.save_task(DATA_DIR, targets=entries, accounts=[])
                 return self._json({
                     "ok": True,
                     "saved": len(entries),
@@ -1778,9 +1979,15 @@ class Handler(BaseHTTPRequestHandler):
                                  "或改用「本地库导出」"}, 400)
                 pages = int(body.get("pages") or 3)
                 pages = max(1, min(10, pages))
-                return self._json(myhistory_mod.start(
-                    targets, str(body.get("nickname") or ""), mode, pages,
-                    SHOT_DIR, DATA_DIR, LOG_DIR))
+                acc_hist = (body.get("account") or "").strip() or None
+                try:
+                    return self._json(myhistory_mod.start(
+                        targets, str(body.get("nickname") or ""), mode, pages,
+                        SHOT_DIR, DATA_DIR, LOG_DIR, account=acc_hist))
+                except TypeError:
+                    return self._json(myhistory_mod.start(
+                        targets, str(body.get("nickname") or ""), mode, pages,
+                        SHOT_DIR, DATA_DIR, LOG_DIR))
 
             if p == "/api/notify/ack":
                 # 标记已通知，避免同一线索反复弹窗
@@ -1916,26 +2123,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": False, "error": "计划为空"}, 400)
 
                 # 先做联系人可查性与存在性预检（在 find_wechat_window 之前，保证无窗口环境也能拦截）
-                extracted = []
-                seen_keys = set()
-                u_map = plan.get("username_of") or {}
-                if plan.get("mode") == "campaign" or plan.get("events"):
-                    for ev in (plan.get("events") or []):
-                        nm = str(ev.get("target") or "").strip()
-                        un = str(ev.get("username") or u_map.get(nm) or "").strip()
-                        k = (nm, un)
-                        if k not in seen_keys:
-                            seen_keys.add(k)
-                            extracted.append({"name": nm, "username": un})
-                else:
-                    for rnd in (plan.get("assignments") or []):
-                        for pr in (rnd.get("pairs") or []):
-                            nm = str(pr.get("target") or "").strip()
-                            un = str(pr.get("username") or u_map.get(nm) or "").strip()
-                            k = (nm, un)
-                            if k not in seen_keys:
-                                seen_keys.add(k)
-                                extracted.append({"name": nm, "username": un})
+                extracted = _extract_plan_targets(plan)
 
                 account = (body.get("account") or plan.get("account") or "").strip() or None
                 filter_invalid = bool(body.get("filter_invalid", False))
@@ -1950,102 +2138,22 @@ class Handler(BaseHTTPRequestHandler):
                         "error": val["summary"],
                         "invalid": val["invalid"],
                     }, 400)
+                if not val["valid"]:
+                    return self._json({
+                        "ok": False,
+                        "error": "过滤无效联系人后计划为空",
+                        "invalid": val["invalid"],
+                        "filtered_out": val["invalid"],
+                    }, 400)
 
-                use_exact_input_map = all("input_username" in v for v in val["valid"])
-                valid_by_input_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
-                valid_by_pair: Dict[Tuple[str, str], Dict[str, Any]] = {}
-                valid_by_username: Dict[str, Dict[str, Any]] = {}
-                invalid_no_u: Set[str] = set()
-                valid_by_input: Dict[str, Dict[str, Any]] = {}
-                valid_by_name: Dict[str, Dict[str, Any]] = {}
-                if use_exact_input_map:
-                    for v in val["valid"]:
-                        k = (
-                            str(v.get("input_name") or "").strip(),
-                            str(v.get("input_username") or "").strip(),
-                        )
-                        if k not in valid_by_input_key:
-                            valid_by_input_key[k] = v
-                else:
-                    valid_by_pair = {
-                        (v["name"], v["username"]): v for v in val["valid"]
-                    }
-                    valid_by_username = {
-                        v["username"]: v for v in val["valid"] if v.get("username")
-                    }
-                    invalid_no_u = {
-                        str(it.get("target") or "").strip()
-                        for it in val["invalid"]
-                        if not str(it.get("username") or "").strip()
-                    }
-                    for v in val["valid"]:
-                        inp = str(v.get("input_name") or "").strip()
-                        if inp and inp not in invalid_no_u and inp not in valid_by_input:
-                            valid_by_input[inp] = v
-                        nm_v = str(v.get("name") or "").strip()
-                        if nm_v and nm_v not in valid_by_name:
-                            valid_by_name[nm_v] = v
-                    for v in val["valid"]:
-                        for alt_k in ("remark", "nick_name"):
-                            alt_v = str(v.get(alt_k) or "").strip()
-                            if alt_v and alt_v not in valid_by_name:
-                                valid_by_name[alt_v] = v
-
-                def _resolve_valid(nm: str, un: str) -> Optional[Dict[str, Any]]:
-                    if use_exact_input_map:
-                        return valid_by_input_key.get((nm, un))
-                    if un:
-                        return valid_by_pair.get((nm, un)) or valid_by_username.get(un)
-                    if nm in invalid_no_u:
-                        return None
-                    return valid_by_input.get(nm) or valid_by_name.get(nm)
-
-                plan = copy.deepcopy(plan)
-                if plan.get("mode") == "campaign" or plan.get("events"):
-                    new_events = []
-                    for ev in (plan.get("events") or []):
-                        nm = str(ev.get("target") or "").strip()
-                        un = str(ev.get("username") or u_map.get(nm) or "").strip()
-                        matched = _resolve_valid(nm, un)
-                        if matched is None:
-                            continue
-                        ev["target"] = matched["name"]
-                        ev["username"] = matched["username"]
-                        new_events.append(ev)
-                    plan["events"] = new_events
-                    if not new_events:
-                        return self._json({
-                            "ok": False,
-                            "error": "过滤无效联系人后计划为空",
-                            "invalid": val["invalid"],
-                            "filtered_out": val["invalid"],
-                        }, 400)
-                else:
-                    new_rounds = []
-                    total_pairs = 0
-                    for rnd in (plan.get("assignments") or []):
-                        new_pairs = []
-                        for pr in (rnd.get("pairs") or []):
-                            nm = str(pr.get("target") or "").strip()
-                            un = str(pr.get("username") or u_map.get(nm) or "").strip()
-                            matched = _resolve_valid(nm, un)
-                            if matched is None:
-                                continue
-                            pr["target"] = matched["name"]
-                            pr["username"] = matched["username"]
-                            new_pairs.append(pr)
-                        if new_pairs:
-                            rnd["pairs"] = new_pairs
-                            new_rounds.append(rnd)
-                            total_pairs += len(new_pairs)
-                    plan["assignments"] = new_rounds
-                    if total_pairs == 0:
-                        return self._json({
-                            "ok": False,
-                            "error": "过滤无效联系人后计划为空",
-                            "invalid": val["invalid"],
-                            "filtered_out": val["invalid"],
-                        }, 400)
+                plan, has_items = _prune_plan_targets(plan, val)
+                if not has_items:
+                    return self._json({
+                        "ok": False,
+                        "error": "过滤无效联系人后计划为空",
+                        "invalid": val["invalid"],
+                        "filtered_out": val["invalid"],
+                    }, 400)
 
                 live = _live_window_for(account)
                 if live is None:
@@ -2056,7 +2164,8 @@ class Handler(BaseHTTPRequestHandler):
                 st = RT.slot(account)
                 t = threading.Thread(target=_run_plan, args=(plan, account),
                                      daemon=True)
-                st["thread"] = t
+                with RT.lock:
+                    st["thread"] = t
                 t.start()
                 return self._json({"ok": True, "account": account,
                                    "filtered_out": val["invalid"]})

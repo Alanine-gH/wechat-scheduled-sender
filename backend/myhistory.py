@@ -1177,16 +1177,18 @@ def self_candidates(data_dir: str, nickname: str = "",
     return list(dict.fromkeys([x for x in out if x]))
 
 
-def _worker(targets, nickname, mode, pages, shot_dir, data_dir, log_dir):
+def _worker(targets, nickname, mode, pages, shot_dir, data_dir, log_dir,
+            account: Optional[str] = None):
     import sender as S
     S.init_com()
+    acc = (account or "").strip() or None
     try:
         # 界面模式必须开库：不是为了发消息，而是为了自动读出
         # 「本人在每个群显示成什么名字」。用户不用填任何东西。
         db = None
         try:
             import contacts as C
-            db = C.get_db()
+            db = C.get_db(acc) if acc else C.get_db()
         except Exception as e:
             JOB.log("读本地库失败：%s（界面模式退回全局昵称）" % e)
 
@@ -1207,7 +1209,11 @@ def _worker(targets, nickname, mode, pages, shot_dir, data_dir, log_dir):
         engine = None
         if mode in ("ui", "both"):
             try:
-                engine = S.SendEngine(should_stop=_cancelled)
+                engine = (
+                    S.SendEngine(account=acc, should_stop=_cancelled)
+                    if acc
+                    else S.SendEngine(should_stop=_cancelled)
+                )
                 with JOB.lock:
                     JOB.engine_error = ""
             except Exception as e:
@@ -1289,7 +1295,8 @@ def _worker(targets, nickname, mode, pages, shot_dir, data_dir, log_dir):
             pass
 
 
-def start(targets, nickname, mode, pages, shot_dir, data_dir, log_dir) -> Dict[str, Any]:
+def start(targets, nickname, mode, pages, shot_dir, data_dir, log_dir,
+          account: Optional[str] = None) -> Dict[str, Any]:
     with JOB.lock:
         if JOB.state == "running":
             return {"ok": False, "error": "已有任务在跑"}
@@ -1307,7 +1314,7 @@ def start(targets, nickname, mode, pages, shot_dir, data_dir, log_dir) -> Dict[s
             % (len(targets or []), mode, pages))
     th = threading.Thread(target=_worker,
                           args=(targets or [], nickname or "", mode, pages,
-                                shot_dir, data_dir, log_dir), daemon=True)
+                                shot_dir, data_dir, log_dir, account), daemon=True)
     th.start()
     return {"ok": True, "started": True, "total": JOB.total}
 

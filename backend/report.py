@@ -22,11 +22,14 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
 LOG_FILE = "delivery_log.jsonl"
 MAX_LINES = 20000            # 日志上限，超出时重写最近的部分
+
+_log_lock = threading.RLock()
 
 # 方案六、首月关键指标（单群）
 KPI_TARGETS = {
@@ -48,7 +51,8 @@ def _log_path(data_dir: str) -> str:
 
 
 def log_delivery(data_dir: str, target: str, kind: str, ok: bool,
-                 at: Optional[int] = None, note: str = "") -> None:
+                 at: Optional[int] = None, note: str = "",
+                 account: str = "") -> None:
     """记一条投放。``kind`` 是 main / hook。"""
     rec = {
         "at": int(at if at is not None else time.time()),
@@ -56,59 +60,66 @@ def log_delivery(data_dir: str, target: str, kind: str, ok: bool,
         "kind": kind or "main",
         "ok": bool(ok),
     }
+    acc = (account or "").strip()
+    if acc:
+        rec["account"] = acc
     if note:
         rec["note"] = note
-    try:
-        os.makedirs(data_dir, exist_ok=True)
-        p = _log_path(data_dir)
-        # 先看行数，超上限就截断重写，避免 jsonl 无限长
-        if os.path.exists(p) and _count_lines(p) > MAX_LINES:
-            _truncate(p, MAX_LINES // 2)
-        with open(p, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+    with _log_lock:
+        try:
+            os.makedirs(data_dir, exist_ok=True)
+            p = _log_path(data_dir)
+            # 先看行数，超上限就截断重写，避免 jsonl 无限长
+            if os.path.exists(p) and _count_lines(p) > MAX_LINES:
+                _truncate(p, MAX_LINES // 2)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
 
 
 def _count_lines(path: str) -> int:
     n = 0
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for _ in f:
-                n += 1
-    except Exception:
-        pass
+    with _log_lock:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for _ in f:
+                    n += 1
+        except Exception:
+            pass
     return n
 
 
 def _truncate(path: str, keep: int) -> None:
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-        with open(path, "w", encoding="utf-8") as f:
-            f.writelines(lines[-keep:])
-    except Exception:
-        pass
+    with _log_lock:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(lines[-keep:])
+        except Exception:
+            pass
 
 
 def load_deliveries(data_dir: str, since_ts: int = 0) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
-    try:
-        with open(_log_path(data_dir), "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                if int(rec.get("at") or 0) >= (since_ts or 0):
-                    out.append(rec)
-    except FileNotFoundError:
-        return []
-    except Exception:
-        return out
+    with _log_lock:
+        try:
+            with open(_log_path(data_dir), "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if int(rec.get("at") or 0) >= (since_ts or 0):
+                        out.append(rec)
+        except FileNotFoundError:
+            return []
+        except Exception:
+            return out
     return out
 
 

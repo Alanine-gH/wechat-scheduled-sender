@@ -24,6 +24,22 @@ except Exception:  # pragma: no cover
 # OS-global clipboard / foreground / UIA input mutex shared with sender.py
 INTERACTION_LOCK = threading.RLock()
 
+_CLIP_SEQ_LOCK = threading.Lock()
+_CLIP_SEQ = 0
+
+
+def current_seq() -> int:
+    """返回当前剪贴板写入代次序号（用于跨线程安全释放）。"""
+    with _CLIP_SEQ_LOCK:
+        return _CLIP_SEQ
+
+
+def _bump_seq() -> int:
+    global _CLIP_SEQ
+    with _CLIP_SEQ_LOCK:
+        _CLIP_SEQ += 1
+        return _CLIP_SEQ
+
 
 def _resolve_lock(lock: Any = None):
     return lock if lock is not None else INTERACTION_LOCK
@@ -94,6 +110,7 @@ def set_image(path: str, lock: Any = None, retries: int = 3) -> bool:
             try:
                 win32clipboard.EmptyClipboard()
                 win32clipboard.SetClipboardData(win32con.CF_DIB, data)
+                _bump_seq()
             finally:
                 try:
                     win32clipboard.CloseClipboard()
@@ -135,6 +152,7 @@ def set_files(paths, lock: Any = None, retries: int = 3) -> bool:
             try:
                 win32clipboard.EmptyClipboard()
                 win32clipboard.SetClipboardData(win32con.CF_HDROP, blob)
+                _bump_seq()
             finally:
                 try:
                     win32clipboard.CloseClipboard()
@@ -145,8 +163,34 @@ def set_files(paths, lock: Any = None, retries: int = 3) -> bool:
         return False
 
 
-def clear(lock: Any = None, retries: int = 3) -> None:
+def clear_if_owner(owner_seq: Optional[int], lock: Any = None, retries: int = 3) -> bool:
+    """仅当剪贴板仍属于 ``owner_seq`` 这一次写入时才清空，避免误删并发线程刚写入的素材。"""
+    if win32clipboard is None or owner_seq is None:
+        return False
+    try:
+        with _resolve_lock(lock):
+            if current_seq() != owner_seq:
+                return False
+            if not _open_clipboard(retries=retries):
+                return False
+            try:
+                win32clipboard.EmptyClipboard()
+                _bump_seq()
+                return True
+            finally:
+                try:
+                    win32clipboard.CloseClipboard()
+                except Exception:
+                    pass
+    except Exception:
+        return False
+
+
+def clear(lock: Any = None, retries: int = 3, owner_seq: Optional[int] = None) -> None:
     """清空剪贴板（发送完把图片清掉，避免下次误粘贴旧内容）。"""
+    if owner_seq is not None:
+        clear_if_owner(owner_seq, lock=lock, retries=retries)
+        return
     if win32clipboard is None:
         return
     try:
@@ -155,6 +199,7 @@ def clear(lock: Any = None, retries: int = 3) -> None:
                 return
             try:
                 win32clipboard.EmptyClipboard()
+                _bump_seq()
             finally:
                 try:
                     win32clipboard.CloseClipboard()

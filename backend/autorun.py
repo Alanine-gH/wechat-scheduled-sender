@@ -27,6 +27,8 @@ TASK_FILE = "auto_task.json"
 
 WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
+_task_lock = threading.RLock()
+
 
 def _path(data_dir: str) -> str:
     return os.path.join(data_dir, TASK_FILE)
@@ -41,27 +43,29 @@ def load_task(data_dir: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {"targets": [], "accounts": [],
                            "last_run_day": "", "last_run_at": 0,
                            "last_result": "", "last_error": ""}
-    try:
-        with open(_path(data_dir), "r", encoding="utf-8") as f:
-            saved = json.load(f) or {}
-        for k in out:
-            if k in saved:
-                out[k] = saved[k]
-    except Exception:
-        pass
+    with _task_lock:
+        try:
+            with open(_path(data_dir), "r", encoding="utf-8") as f:
+                saved = json.load(f) or {}
+            for k in out:
+                if k in saved:
+                    out[k] = saved[k]
+        except Exception:
+            pass
     return out
 
 
 def save_task(data_dir: str, **patch) -> Dict[str, Any]:
-    cur = load_task(data_dir)
-    cur.update({k: v for k, v in patch.items() if k in cur})
-    try:
-        os.makedirs(data_dir, exist_ok=True)
-        with open(_path(data_dir), "w", encoding="utf-8") as f:
-            json.dump(cur, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
-    return cur
+    with _task_lock:
+        cur = load_task(data_dir)
+        cur.update({k: v for k, v in patch.items() if k in cur})
+        try:
+            os.makedirs(data_dir, exist_ok=True)
+            with open(_path(data_dir), "w", encoding="utf-8") as f:
+                json.dump(cur, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        return cur
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +243,7 @@ class AutoRunner:
             "last_check": self.last_check,
             "fire_count": self.fire_count,
             "targets": task.get("targets") or [],
+            "accounts": task.get("accounts") or [],
             "last_run_day": task.get("last_run_day") or "",
             "last_run_at": task.get("last_run_at") or 0,
             "last_result": task.get("last_result") or "",

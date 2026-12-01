@@ -515,3 +515,120 @@ describe('Duplicate names, preflight validation & invalid target removal', () =>
     assert.deepEqual(preOk.validTargets.map(t => t.username), ['wxid_dup_1', 'wxid_dup_2']);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 测试组 6：onSelectionChange 回调与双微信 DOM 锚点完整性 (v2.0.6)
+// ---------------------------------------------------------------------------
+describe('onSelectionChange callback & dual-WeChat UI DOM anchors', () => {
+  it('invokes onSelectionChange across selectAll, selectAllGroups, marquee drag, checkbox, chip remove, removeInvalid, clearAll', () => {
+    const docTarget = makeEventTarget();
+    const doc = {
+      addEventListener: docTarget.addEventListener.bind(docTarget),
+      removeEventListener: docTarget.removeEventListener.bind(docTarget),
+      createElement: (tag) => makeElement(tag),
+      dispatchEvent(evt) {
+        docTarget.dispatchEvent(evt, 'capture');
+        if (!evt._stopped) docTarget.dispatchEvent(evt, 'bubble');
+      }
+    };
+    const rootEl = makeElement('div', 'msel');
+    const btnEl = makeElement('button', 'mselBtn');
+    const panelEl = makeElement('div', 'mselPanel');
+    const textEl = makeElement('span', 'mselText');
+    const searchEl = makeElement('input', 'mselSearch');
+    const listEl = makeElement('div', 'mselList');
+    listEl._rect = { left: 100, top: 100, right: 420, bottom: 390, width: 320, height: 290 };
+    const chipsEl = makeElement('div', 'chips');
+    const mGroupsEl = makeElement('div', 'mGroups');
+    const mFriendsEl = makeElement('div', 'mFriends');
+    const mSelectedEl = makeElement('div', 'mSelected');
+    const selAllBtn = makeElement('button', 'selAll');
+    const selAllGroupsBtn = makeElement('button', 'selAllGroups');
+    const selNoneBtn = makeElement('button', 'selNone');
+    const warnEl = makeElement('div', 'selWarn');
+    rootEl.contains = (t) => t === rootEl || t === btnEl || t === panelEl || t === listEl;
+
+    let rawHtml = '';
+    Object.defineProperty(listEl, 'innerHTML', {
+      get() { return rawHtml; },
+      set(v) { rawHtml = String(v || ''); parseMselListHtml(listEl); }
+    });
+
+    const selected = new Map();
+    const changeSizes = [];
+    const ctrl = WcsMsel.createMselController({
+      rootEl, btnEl, panelEl, textEl, searchEl, listEl, chipsEl,
+      mGroupsEl, mFriendsEl, mSelectedEl, selAllBtn, selAllGroupsBtn, selNoneBtn, warnEl,
+      selected,
+      toastFn: () => {},
+      getAccountFn: () => 'accA',
+      onSelectionChange: (selMap) => changeSizes.push(selMap.size),
+      doc
+    });
+
+    const makeEvent = (type, extra = {}) => Object.assign({
+      type, button: 0, clientX: 0, clientY: 0, ctrlKey: false, metaKey: false, altKey: false,
+      target: listEl, _stopped: false, preventDefault() {}, stopPropagation() { this._stopped = true; }
+    }, extra);
+
+    const g1 = { kind: 'group', username: 'g1@chatroom', name: '群1', findable: true };
+    const f1 = { kind: 'friend', username: 'wxid_1', name: '友1', findable: true };
+    const f2 = { kind: 'friend', username: 'wxid_2', name: '友2', findable: true };
+    ctrl.setContacts([g1], [f1, f2]);
+    assert.equal(changeSizes.length, 0);
+
+    // 1) checkbox change
+    const cb1 = listEl._parsedCheckboxes.find(c => c.dataset.key === 'friend::wxid_1');
+    cb1.checked = true;
+    listEl.dispatchEvent(makeEvent('change', { target: cb1 }));
+    assert.deepEqual(changeSizes, [1]);
+
+    // 2) selectAllGroups
+    selAllGroupsBtn.dispatchEvent(makeEvent('click', { target: selAllGroupsBtn }));
+    assert.deepEqual(changeSizes, [1, 2]);
+
+    // 3) clearAll
+    selNoneBtn.dispatchEvent(makeEvent('click', { target: selNoneBtn }));
+    assert.deepEqual(changeSizes, [1, 2, 0]);
+
+    // 4) marquee < 4px should NOT fire onSelectionChange; >= 4px MUST fire
+    listEl.dispatchEvent(makeEvent('mousedown', { clientX: 110, clientY: 110 }));
+    doc.dispatchEvent(makeEvent('mousemove', { clientX: 111, clientY: 111 }));
+    doc.dispatchEvent(makeEvent('mouseup', { clientX: 111, clientY: 111 }));
+    assert.deepEqual(changeSizes, [1, 2, 0]);
+
+    listEl.dispatchEvent(makeEvent('mousedown', { clientX: 110, clientY: 110 }));
+    doc.dispatchEvent(makeEvent('mousemove', { clientX: 250, clientY: 165 }));
+    doc.dispatchEvent(makeEvent('mouseup', { clientX: 250, clientY: 165 }));
+    assert.deepEqual(changeSizes, [1, 2, 0, 2]);
+
+    // 5) chip remove
+    const xEl = makeElement('span');
+    xEl.classList = makeClassList(['x']);
+    xEl.dataset.key = 'group::g1@chatroom';
+    chipsEl.dispatchEvent(makeEvent('click', { target: xEl }));
+    assert.deepEqual(changeSizes, [1, 2, 0, 2, 1]);
+
+    // 6) selectAll
+    selAllBtn.dispatchEvent(makeEvent('click', { target: selAllBtn }));
+    assert.deepEqual(changeSizes, [1, 2, 0, 2, 1, 3]);
+
+    // 7) removeInvalid
+    const removed = ctrl.removeInvalid([{ username: 'wxid_2' }]);
+    assert.equal(removed, 1);
+    assert.deepEqual(changeSizes, [1, 2, 0, 2, 1, 3, 2]);
+  });
+
+  it('includes v2.0.6 dual-WeChat control DOM anchors in frontend/index.html', () => {
+    const html = fs.readFileSync(path.join(ROOT, 'frontend', 'index.html'), 'utf8');
+    for (const id of [
+      'accountSel', 'instPanel', 'instList', 'startDualBtn', 'startBtn',
+      'stopCurBtn', 'acctProgressBox', 'logs', 'saveDualAutoBtn'
+    ]) {
+      assert.ok(html.includes(`id="${id}"`), `missing #${id}`);
+    }
+    assert.ok(html.includes('id="autoTargetSummary"'), 'missing #autoTargetSummary');
+    assert.ok(html.includes('inst-switch-btn'), 'missing .inst-switch-btn');
+    assert.ok(html.includes('inst-stop-btn'), 'missing .inst-stop-btn');
+  });
+});

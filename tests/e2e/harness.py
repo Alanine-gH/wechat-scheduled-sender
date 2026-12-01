@@ -113,6 +113,7 @@ class SimServerHandle:
         send_delay_ms: int = 25,
         op_delay_ms: int = 5,
         messages_text: str = "第一条测试消息\n第二条测试消息\n",
+        campaign_text: Optional[str] = None,
         settings_override: Optional[Dict[str, Any]] = None,
         write_xwechat_config: bool = True,
         create_wxdir: bool = True,
@@ -145,10 +146,19 @@ class SimServerHandle:
         if self.wxdir:
             os.makedirs(self.wxdir, exist_ok=True)
 
-        # Pre-seed messages & fast deterministic settings
+        # Pre-seed messages, campaign & fast deterministic settings
         if messages_text is not None:
             with open(os.path.join(self.data_root, "data", "messages.txt"), "w", encoding="utf-8") as f:
                 f.write(messages_text)
+        if campaign_text is not None:
+            camp_raw = campaign_text
+        elif messages_text is not None:
+            first_line = next((ln.strip() for ln in messages_text.splitlines() if ln.strip() and not ln.strip().startswith("#")), "自动运行测试消息")
+            camp_raw = f"# === 正文 ===\n{first_line}\n"
+        else:
+            camp_raw = "# === 正文 ===\n自动运行测试消息\n"
+        with open(os.path.join(self.data_root, "data", "campaign.txt"), "w", encoding="utf-8") as f:
+            f.write(camp_raw)
 
         base_settings: Dict[str, Any] = {
             "interval_min": 0.1,

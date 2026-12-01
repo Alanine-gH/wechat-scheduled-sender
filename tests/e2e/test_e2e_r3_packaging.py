@@ -22,6 +22,24 @@ from tests.e2e.harness import _scratch_base
 
 
 class TestR3Packaging(unittest.TestCase):
+    def test_r3_00_e2e_package_init_exists_and_not_gitignored(self) -> None:
+        init_path = os.path.join(REPO_ROOT, "tests", "e2e", "__init__.py")
+        self.assertTrue(os.path.isfile(init_path), f"Missing {init_path}")
+        cp = subprocess.run(
+            ["git", "check-ignore", "tests/e2e/__init__.py"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+        )
+        self.assertNotEqual(
+            cp.returncode,
+            0,
+            f"tests/e2e/__init__.py must NOT be ignored by .gitignore (stdout={cp.stdout!r})",
+        )
+
     def test_r3_01_package_json_excludes_tests_and_runtime_data(self) -> None:
         pkg_path = os.path.join(REPO_ROOT, "package.json")
         with open(pkg_path, "r", encoding="utf-8") as f:
@@ -101,7 +119,7 @@ class TestR3Packaging(unittest.TestCase):
                     token,
                     "--quiet",
                     "--version",
-                    "2.1.0",
+                    "2.0.6",
                 ],
                 cwd=data_root,
                 env=env,
@@ -136,7 +154,7 @@ class TestR3Packaging(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 401)
             ctx.exception.close()
 
-            # 2) Authenticated /api/app must return 200 with version 2.1.0 & isolated data_root
+            # 2) Authenticated /api/app must return 200 with version 2.0.6 & isolated data_root
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/app",
                 headers={"X-Token": token},
@@ -145,7 +163,7 @@ class TestR3Packaging(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 info = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(info.get("ok"))
-            self.assertEqual(info.get("version"), "2.1.0")
+            self.assertEqual(info.get("version"), "2.0.6")
             self.assertEqual(os.path.normcase(info.get("data_root", "")), os.path.normcase(data_root))
 
             # 3) Static frontend index.html served cleanly without token
@@ -188,7 +206,7 @@ class TestR3Packaging(unittest.TestCase):
         "Set WCS_E2E_VERIFY_DIST=1 after M5 build to verify dist/ artifacts",
     )
     def test_r3_04_opt_in_dist_exe_and_unpacked_resources(self) -> None:
-        ver = os.environ.get("WCS_E2E_VERSION", "2.1.0").lstrip("vV")
+        ver = os.environ.get("WCS_E2E_VERSION", "2.0.6").lstrip("vV")
         exe_path = os.path.join(REPO_ROOT, "dist", f"WeChatSender-{ver}-x64.exe")
         self.assertTrue(os.path.isfile(exe_path), f"Missing built installer: {exe_path}")
         self.assertGreater(os.path.getsize(exe_path), 10 * 1024 * 1024)
@@ -206,7 +224,7 @@ class TestR3Packaging(unittest.TestCase):
         "Set WCS_E2E_VERIFY_RELEASE=1 after M5 release to verify GitHub Release asset",
     )
     def test_r3_05_opt_in_github_release_contains_exe_asset(self) -> None:
-        ver = os.environ.get("WCS_E2E_VERSION", "2.1.0").lstrip("vV")
+        ver = os.environ.get("WCS_E2E_VERSION", "2.0.6").lstrip("vV")
         tag = f"v{ver}"
         cp = subprocess.run(
             ["gh", "release", "view", tag, "--json", "tagName,assets"],

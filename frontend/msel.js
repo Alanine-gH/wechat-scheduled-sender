@@ -290,6 +290,13 @@
     const selected = opts.selected instanceof Map ? opts.selected : new Map();
     const toastFn = typeof opts.toastFn === 'function' ? opts.toastFn : function () {};
     const getAccountFn = typeof opts.getAccountFn === 'function' ? opts.getAccountFn : function () { return ''; };
+    const onSelectionChange = typeof opts.onSelectionChange === 'function' ? opts.onSelectionChange : null;
+
+    function notifySelectionChange() {
+      if (onSelectionChange) {
+        try { onSelectionChange(selected); } catch (_) {}
+      }
+    }
 
     const mselEl = opts.rootEl;
     const btnEl = opts.btnEl;
@@ -457,7 +464,10 @@
       clearWarn();
       renderList();
       renderChips();
-      if (removed > 0) toastFn('已移除 ' + removed + ' 个不可定位目标');
+      if (removed > 0) {
+        notifySelectionChange();
+        toastFn('已移除 ' + removed + ' 个不可定位目标');
+      }
       return removed;
     }
 
@@ -468,6 +478,7 @@
       renderList();
       renderChips();
       clearWarn();
+      notifySelectionChange();
       if (res.added === 0) {
         toastFn('没有可定位的联系人可选');
       } else if (res.skipped > 0) {
@@ -485,6 +496,7 @@
       renderList();
       renderChips();
       clearWarn();
+      notifySelectionChange();
       if (res.added === 0) {
         toastFn('没有可定位的群聊可选');
       } else if (res.skipped > 0) {
@@ -500,6 +512,7 @@
       clearWarn();
       renderList();
       renderChips();
+      notifySelectionChange();
     }
 
     function onDocumentMouseMove(e) {
@@ -597,6 +610,7 @@
         setTimeout(function () { justDragged = false; }, 0);
         renderChips();
         clearWarn();
+        notifySelectionChange();
       }
     }
 
@@ -661,6 +675,7 @@
           else selected.delete(key);
           clearWarn();
           renderChips();
+          notifySelectionChange();
         });
 
         listEl.addEventListener('click', function (e) {
@@ -710,6 +725,7 @@
           clearWarn();
           renderChips();
           renderList();
+          notifySelectionChange();
         });
       }
 

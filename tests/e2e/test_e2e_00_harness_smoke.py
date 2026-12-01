@@ -222,6 +222,70 @@ class TestHarnessSmoke(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_smoke_05_sim_os_catches_foreground_and_clipboard_continuity_violations(self) -> None:
+        from tests.e2e.sim_os import _BaseMockControl, _MockChatInputField
+
+        tmp = tempfile.mkdtemp(prefix="wcs-fg-clip-smoke-", dir=_scratch_base())
+        try:
+            trace_path = os.path.join(tmp, "trace.jsonl")
+            state_path = os.path.join(tmp, "sim_state.json")
+            st = SimOSState(
+                {
+                    "trace_path": trace_path,
+                    "state_path": state_path,
+                    "send_delay_ms": 5,
+                    "op_delay_ms": 1,
+                    "instances": [
+                        {"hwnd": 0x10010, "pid": 51001, "account": "accA", "wxid": "accA", "gate_active": True},
+                        {"hwnd": 0x20020, "pid": 52002, "account": "accB", "wxid": "accB", "gate_active": True},
+                    ],
+                }
+            )
+            inst_a, inst_b = st.instances[0], st.instances[1]
+
+            # 1) Foreground mismatch on Click & SendKeys must record CONCURRENCY_VIOLATION
+            st.foreground_hwnd = inst_b.hwnd
+            _BaseMockControl(st, inst_a).Click()
+            _BaseMockControl(st, inst_a).SendKeys("{Home}")
+            self.assertEqual(len(st.violations), 2)
+            self.assertTrue(all(v["section"] == "foreground_mismatch" for v in st.violations))
+
+            # 2) Ctrl+V with empty clipboard must record CONCURRENCY_VIOLATION
+            st.violations.clear()
+            st.foreground_hwnd = inst_a.hwnd
+            _MockChatInputField(st, inst_a).SendKeys("{Ctrl}v")
+            self.assertEqual(len(st.violations), 1)
+            self.assertEqual(st.violations[0]["section"], "clipboard_empty")
+
+            # 3) Ctrl+V when clipboard was written by another window/thread must record CONCURRENCY_VIOLATION
+            st.violations.clear()
+            done = threading.Event()
+
+            def _other_writer() -> None:
+                st.clipboard_data = {"format": 8, "size": 16}
+                st.clipboard_writer_hwnd = inst_b.hwnd
+                st.clipboard_writer_tid = threading.get_ident()
+                done.set()
+
+            t = threading.Thread(target=_other_writer)
+            t.start()
+            done.wait(timeout=2.0)
+            t.join(timeout=2.0)
+
+            _MockChatInputField(st, inst_a).SendKeys("{Ctrl}v")
+            self.assertEqual(len(st.violations), 1)
+            self.assertEqual(st.violations[0]["section"], "clipboard_owner_mismatch")
+
+            # 4) Proper foreground + same-thread clipboard write passes with 0 violations
+            st.violations.clear()
+            st.clipboard_data = {"format": 8, "size": 16}
+            st.clipboard_writer_hwnd = inst_a.hwnd
+            st.clipboard_writer_tid = threading.get_ident()
+            _MockChatInputField(st, inst_a).SendKeys("{Ctrl}v")
+            self.assertEqual(len(st.violations), 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

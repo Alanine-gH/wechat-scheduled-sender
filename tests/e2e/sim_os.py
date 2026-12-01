@@ -86,6 +86,9 @@ class SimOSState:
 
         # Clipboard state
         self.clipboard_owner_tid: Optional[int] = None
+        self._clipboard_open_hwnd: Optional[int] = None
+        self.clipboard_writer_tid: Optional[int] = None
+        self.clipboard_writer_hwnd: Optional[int] = None
         self.clipboard_data: Optional[Dict[str, Any]] = None
         self.clipboard_cleared_count: int = 0
 
@@ -209,6 +212,69 @@ class SimOSState:
             return self.by_hwnd.get(int(hwnd))
         return self.by_hwnd.get(self.focused_hwnd) or self.by_hwnd.get(self.foreground_hwnd)
 
+    def record_violation(self, section: str, hwnd: Optional[int] = None, detail: str = "", **extra: Any) -> None:
+        tid = threading.get_ident()
+        violation = {
+            "event": "CONCURRENCY_VIOLATION",
+            "section": section,
+            "tid": tid,
+            "hwnd": hwnd,
+            "detail": detail,
+            "ts_ns": time.monotonic_ns(),
+            **extra,
+        }
+        with self._lock:
+            self.violations.append(violation)
+        self.trace(
+            "CONCURRENCY_VIOLATION",
+            section=section,
+            hwnd=hwnd,
+            detail=detail,
+            **extra,
+        )
+        self.snapshot_state()
+
+    def check_foreground(self, inst: Optional[SimInstance], op: str) -> None:
+        if inst is None:
+            return
+        with self._lock:
+            fg = self.foreground_hwnd
+        if fg != inst.hwnd:
+            self.record_violation(
+                "foreground_mismatch",
+                hwnd=inst.hwnd,
+                detail=f"{op}: expected foreground_hwnd={inst.hwnd}, got {fg}",
+                expected_hwnd=inst.hwnd,
+                actual_foreground_hwnd=fg,
+            )
+
+    def check_clipboard_for_paste(self, inst: SimInstance) -> None:
+        cur_tid = threading.get_ident()
+        with self._lock:
+            data = self.clipboard_data
+            writer_hwnd = self.clipboard_writer_hwnd
+            writer_tid = self.clipboard_writer_tid
+        if data is None:
+            self.record_violation(
+                "clipboard_empty",
+                hwnd=inst.hwnd,
+                detail="Ctrl+V ran while clipboard is empty",
+            )
+            return
+        if writer_hwnd != inst.hwnd or writer_tid != cur_tid:
+            self.record_violation(
+                "clipboard_owner_mismatch",
+                hwnd=inst.hwnd,
+                detail=(
+                    f"Ctrl+V clipboard writer mismatch: writer_hwnd={writer_hwnd}, "
+                    f"writer_tid={writer_tid}, expected_hwnd={inst.hwnd}, cur_tid={cur_tid}"
+                ),
+                writer_hwnd=writer_hwnd,
+                writer_tid=writer_tid,
+                expected_hwnd=inst.hwnd,
+                cur_tid=cur_tid,
+            )
+
 
 # ---------------------------------------------------------------------------
 # Simulated Win32 & UIA Controls
@@ -259,10 +325,12 @@ class _BaseMockControl:
 
     def Click(self) -> None:
         with self._state.critical("uia_input", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail=f"Click:{self.AutomationId or self.Name}"):
+            self._state.check_foreground(self._inst, f"Click:{self.AutomationId or self.Name}")
             self._state.focused_hwnd = self._inst.hwnd
 
     def SendKeys(self, keys: str, waitTime: float = 0.05) -> None:
         with self._state.critical("sendkeys", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail=keys):
+            self._state.check_foreground(self._inst, f"SendKeys:{keys}")
             _handle_sendkeys(self._state, self._inst, keys)
 
     def GetChildren(self) -> List[Any]:
@@ -305,6 +373,7 @@ class _MockSessionItem(_BaseMockControl):
 
     def Click(self) -> None:
         with self._state.critical("uia_input", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail=self.AutomationId):
+            self._state.check_foreground(self._inst, f"Click:{self.AutomationId}")
             self._state.focused_hwnd = self._inst.hwnd
             self._inst.current_chat_name = self.Name
             self._inst.current_chat_username = self.username
@@ -354,6 +423,7 @@ class _MockSendButton(_BaseMockControl):
 
     def Click(self) -> None:
         with self._state.critical("uia_input", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail="send_btn"):
+            self._state.check_foreground(self._inst, "Click:send_btn")
             self._state.focused_hwnd = self._inst.hwnd
             _commit_mock_send(self._state, self._inst)
 
@@ -384,6 +454,7 @@ class _MockChatInputField(_BaseMockControl):
 
     def SendKeys(self, keys: str, waitTime: float = 0.05) -> None:
         with self._state.critical("sendkeys", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail=keys):
+            self._state.check_foreground(self._inst, f"ChatInputField.SendKeys:{keys}")
             _handle_sendkeys(self._state, self._inst, keys)
 
 
@@ -453,6 +524,7 @@ def _handle_sendkeys(state: SimOSState, inst: SimInstance, keys: str) -> None:
         inst.input_text = ""
         inst.staged_media = None
     elif "{Ctrl}v" in keys:
+        state.check_clipboard_for_paste(inst)
         if state.clipboard_data is not None:
             inst.staged_media = dict(state.clipboard_data)
     elif "{Enter}" in keys:
@@ -693,20 +765,29 @@ def install(config: Dict[str, Any]) -> SimOSState:
         tid = threading.get_ident()
         state.enter_critical("clipboard", hwnd=hwnd, detail="OpenClipboard")
         if state.clipboard_owner_tid is not None and state.clipboard_owner_tid != tid:
-            state.trace("CONCURRENCY_VIOLATION", section="clipboard", detail="OpenClipboard while owned by another thread")
+            state.record_violation("clipboard", hwnd=hwnd, detail="OpenClipboard while owned by another thread")
         state.clipboard_owner_tid = tid
+        state._clipboard_open_hwnd = int(hwnd) if hwnd else None
 
     def EmptyClipboard():
-        state.clipboard_data = None
-        state.clipboard_cleared_count += 1
+        with state._lock:
+            state.clipboard_data = None
+            state.clipboard_writer_tid = None
+            state.clipboard_writer_hwnd = None
+            state.clipboard_cleared_count += 1
         state.trace("clipboard_empty")
 
     def SetClipboardData(fmt, data):
         sz = len(data) if hasattr(data, "__len__") else 0
-        state.clipboard_data = {"format": int(fmt), "size": sz}
+        tid = threading.get_ident()
+        with state._lock:
+            writer_hwnd = state._clipboard_open_hwnd if state._clipboard_open_hwnd is not None else state.foreground_hwnd
+            state.clipboard_data = {"format": int(fmt), "size": sz}
+            state.clipboard_writer_tid = tid
+            state.clipboard_writer_hwnd = writer_hwnd
         if state.op_delay_s > 0:
             time.sleep(state.op_delay_s)
-        state.trace("clipboard_set", format=int(fmt), size=sz)
+        state.trace("clipboard_set", format=int(fmt), size=sz, writer_hwnd=writer_hwnd, writer_tid=tid)
 
     def GetClipboardData(fmt):
         if state.clipboard_data and state.clipboard_data.get("format") == int(fmt):
@@ -718,6 +799,7 @@ def install(config: Dict[str, Any]) -> SimOSState:
 
     def CloseClipboard():
         state.clipboard_owner_tid = None
+        state._clipboard_open_hwnd = None
         state.exit_critical("clipboard", hwnd=None)
         state.snapshot_state()
 
@@ -803,6 +885,7 @@ def install(config: Dict[str, Any]) -> SimOSState:
         hwnd = inst.hwnd if inst else None
         with state.critical("sendkeys", hwnd=hwnd, delay_s=state.send_delay_s, detail=keys):
             if inst is not None:
+                state.check_foreground(inst, f"auto.SendKeys:{keys}")
                 _handle_sendkeys(state, inst, keys)
 
     def GetRootControl():
