@@ -451,8 +451,13 @@
     </section>
 
     <section class="card rise full" style="animation-delay:.22s">
-      <h2>运行日志</h2>
-      <p class="hint" id="shotHint">截图保存在 shots/&lt;日期&gt;/ 目录下</p>
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <div>
+          <h2 style="margin:0">运行日志</h2>
+          <p class="hint" id="shotHint" style="margin:2px 0 0">截图保存在 shots/&lt;日期&gt;/ 目录下；遇到问题请点右侧「下载排查日志」，把压缩包发给开发者（内含微信版本号与运行日志）</p>
+        </div>
+        <button class="btn" id="downloadLogs" type="button">下载排查日志</button>
+      </div>
       <div class="log-bar" id="logFilterBar" style="display:none"></div>
       <div class="logs" id="logs"><div class="l"><span class="t">等待开始…</span></div></div>
     </section>
@@ -2733,6 +2738,27 @@ $('resetWeek').addEventListener('click', async ()=>{
 $('pollInbox').addEventListener('click', pollInbox);
 $('reloadLeads').addEventListener('click', loadLeads);
 $('exportLeads').addEventListener('click', exportLeads);
+if($('downloadLogs')) $('downloadLogs').addEventListener('click', async ()=>{
+  try{
+    const headers = API_TOKEN ? {'X-Token': API_TOKEN} : {};
+    const resp = await fetch(API_BASE + '/api/logs/download', {headers});
+    if(!resp.ok) throw new Error('HTTP ' + resp.status);
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    a.download = `WeChatSender-logs-${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 1000);
+    toast('已下载排查日志压缩包，请直接发给开发者');
+  }catch(e){
+    toast('下载排查日志失败：' + e.message);
+  }
+});
 $('reloadReport').addEventListener('click', loadReport);
 $('leadFilter').addEventListener('change', loadLeads);
 $('testNotify').addEventListener('click', testNotification);

@@ -68,6 +68,7 @@ import settings as settings_mod  # noqa: E402
 import targets as targets_mod  # noqa: E402
 import update as update_mod  # noqa: E402
 import wxdir  # noqa: E402
+import sender  # noqa: E402
 from sender import SendEngine, find_wechat_window, INTERACTION_LOCK  # noqa: E402
 
 ROOT = userdata.data_root()
@@ -1303,9 +1304,15 @@ def _run_plan(plan: dict, account: Optional[str] = None,
                 account=account,
                 interaction_lock=INTERACTION_LOCK,
                 should_stop=lambda: not st["running"])
-        RT.log("INFO", "已连接微信窗口 hwnd=%s%s"
+        wx_ver = (
+            (sender.detect_wechat_version() or "未知")
+            if type(engine).__name__ == "SendEngine" else "stub"
+        )
+        RT.log("INFO", "已连接微信窗口 hwnd=%s（%s微信 %s，软件 v%s）"
                % (engine.hwnd,
-                  ("（账号 %s）" % account) if account else ""))
+                  ("账号 %s，" % account) if account else "",
+                  wx_ver,
+                  APP_VERSION or "dev"))
         plan["_slot"] = st
         _execute_plan(engine, plan)
     except Exception as exc:
@@ -1473,6 +1480,80 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with open(path, "rb") as f:
                 self._send(200, f.read(), ctype)
+        except Exception:
+            self._send(404, b"not found", "text/plain; charset=utf-8")
+
+    def _download_logs_zip(self):
+        """打包近期运行日志、Electron 日志与环境摘要（含微信版本号）为 zip 下载。"""
+        import io
+        import platform
+        import zipfile
+
+        buf = io.BytesIO()
+        wx_ver = "未知"
+        try:
+            wx_ver = sender.detect_wechat_version() or "未知"
+        except Exception:
+            pass
+        wins = []
+        try:
+            wins = sender.find_wechat_windows(restore=False, include_iconic=True)
+        except Exception:
+            wins = []
+        summary = [
+            "app_version: %s" % (APP_VERSION or "dev"),
+            "python_version: %s" % sys.version.split()[0],
+            "os: %s" % platform.platform(),
+            "wechat_version: %s" % wx_ver,
+            "wechat_windows_count: %d" % len(wins),
+            "wechat_windows: %s" % json.dumps(wins, ensure_ascii=False),
+            "data_dir: %s" % DATA_DIR,
+            "log_dir: %s" % LOG_DIR,
+            "generated_at: %s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+        ]
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("env_summary.txt", ("\n".join(summary) + "\n").encode("utf-8"))
+            try:
+                snap = DEV_DIAG.snapshot(
+                    RT,
+                    app_version=APP_VERSION or "dev",
+                    python_version=sys.version.split()[0],
+                    **_dev_redact_kw(),
+                )
+                zf.writestr("devdiag_report.json",
+                            json.dumps(snap, ensure_ascii=False, indent=2).encode("utf-8"))
+            except Exception:
+                pass
+            if os.path.isdir(LOG_DIR):
+                try:
+                    entries = sorted(
+                        (fn for fn in os.listdir(LOG_DIR) if fn.endswith((".log", ".txt"))),
+                        key=lambda fn: os.path.getmtime(os.path.join(LOG_DIR, fn)),
+                        reverse=True,
+                    )
+                    run_logs = [fn for fn in entries if fn.startswith("run-")][:3]
+                    other_logs = [fn for fn in entries if not fn.startswith("run-")][:5]
+                    for fn in run_logs + other_logs:
+                        fp = os.path.join(LOG_DIR, fn)
+                        if os.path.isfile(fp) and os.path.getsize(fp) <= 5 * 1024 * 1024:
+                            zf.write(fp, arcname="logs/" + fn)
+                except Exception:
+                    pass
+        data = buf.getvalue()
+        fname = "WeChatSender-logs-%s.zip" % time.strftime("%Y%m%d-%H%M%S")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", 'attachment; filename="%s"' % fname)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Token")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except Exception:
+            pass
         except FileNotFoundError:
             self._send(404, b"not found", "text/plain; charset=utf-8")
 
@@ -1680,6 +1761,8 @@ class Handler(BaseHTTPRequestHandler):
                     python_version=sys.version.split()[0],
                     **_dev_redact_kw(),
                 ))
+            if p == "/api/logs/download":
+                return self._download_logs_zip()
             if p.startswith("/shots/"):
                 rel = os.path.normpath(p[len("/shots/"):]).replace("..", "")
                 return self._file(os.path.join(SHOT_DIR, rel), "image/png")

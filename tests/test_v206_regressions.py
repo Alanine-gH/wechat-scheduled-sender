@@ -1013,6 +1013,31 @@ class TestServerDualWeChatAndAutoRunRegressions(unittest.TestCase):
         self.assertEqual(c_clr, 200, r_clr)
         self.assertTrue(r_clr.get("ok"))
 
+    def test_logs_download_zip_includes_wechat_version_and_logs(self):
+        import io
+        import urllib.request
+        import zipfile
+        import sender as sender_mod
+
+        os.makedirs(server_mod.LOG_DIR, exist_ok=True)
+        run_log = os.path.join(server_mod.LOG_DIR, "run-20261202.log")
+        with open(run_log, "w", encoding="utf-8") as f:
+            f.write("[12:00:00] INFO 已连接微信窗口 hwnd=123（微信 4.2.0.53）\n")
+
+        with mock.patch.object(server_mod.sender, "detect_wechat_version", return_value="4.2.0.53"), \
+             mock.patch.object(server_mod.sender, "find_wechat_windows", return_value=[]):
+            req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/logs/download")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("application/zip", resp.headers.get("Content-Type", ""))
+                raw = resp.read()
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            names = zf.namelist()
+            self.assertIn("env_summary.txt", names)
+            self.assertIn("logs/run-20261202.log", names)
+            env_txt = zf.read("env_summary.txt").decode("utf-8")
+            self.assertIn("wechat_version: 4.2.0.53", env_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

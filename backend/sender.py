@@ -1376,22 +1376,23 @@ class SendEngine:
                     focus_wait=0.15, after_wait=0.4
                 )
 
-        def _scan_pass(use_uname: str) -> Tuple[bool, int, int, int, int, int]:
+        def _scan_pass(use_uname: str) -> Tuple[bool, int, int, int, int, int, List[str]]:
             p_scanned = 0
             p_scrolled = 0
             p_aid_count = 0
             p_id_aid_count = 0
             p_name_hits = 0
+            p_sample_aids: List[str] = []
             _scroll_to_top()
             for _round in range(max_scroll + 1):
                 if self.cancelled():
                     self.last_session_error = "已取消"
-                    return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits
+                    return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits, p_sample_aids
                 try:
                     items = lst.GetChildren()
                 except Exception:
                     self.last_session_error = "读取会话列表失败"
-                    return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits
+                    return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits, p_sample_aids
                 p_scanned += len(items)
                 page_uname = (
                     "" if (use_uname and p_id_aid_count == 0 and _page_uses_display_aid(items, use_uname))
@@ -1400,6 +1401,8 @@ class SendEngine:
                 for it in items:
                     try:
                         aid = getattr(it, "AutomationId", None) or ""
+                        if len(p_sample_aids) < 3 and aid:
+                            p_sample_aids.append(aid[:40])
                         if aid.startswith("session_item_"):
                             p_aid_count += 1
                             if self._is_id_suffix(aid[len("session_item_"):]):
@@ -1409,16 +1412,16 @@ class SendEngine:
                         if self._match_session_item(it, target, want, page_uname):
                             return (
                                 self._click_item_control(it, lock),
-                                p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits,
+                                p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits, p_sample_aids,
                             )
                     except Exception:
                         continue
                 if not self._scroll_session_list(lst, lock=lock):
                     break
                 p_scrolled += 1
-            return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits
+            return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits, p_sample_aids
 
-        ok, scrolled, scanned, aid_count, id_aid_count, name_hits = _scan_pass(uname)
+        ok, scrolled, scanned, aid_count, id_aid_count, name_hits, sample_aids = _scan_pass(uname)
         if ok:
             return True
         if self.cancelled() or self.last_session_error in ("已取消", "读取会话列表失败"):
@@ -1427,7 +1430,7 @@ class SendEngine:
         # 若整轮扫描均未出现内部 ID 形态的 session_item_*（包括完全无 aid 或 aid 为显示名），
         # 且显示名曾命中目标，则回退按显示名精确点开，不破坏重名防护。
         if uname and id_aid_count == 0 and name_hits > 0:
-            ok2, sc2, sn2, _, _, _ = _scan_pass("")
+            ok2, sc2, sn2, _, _, _, _ = _scan_pass("")
             scrolled += sc2
             scanned += sn2
             if ok2:
@@ -1435,9 +1438,11 @@ class SendEngine:
             if self.cancelled() or self.last_session_error in ("已取消", "读取会话列表失败"):
                 return False
 
+        wx_ver = detect_wechat_version() or "未知"
+        sample_str = ",".join(sample_aids) if sample_aids else "无"
         self.last_session_error = (
-            "会话列表翻了 %d 屏、共扫过 %d 项（aid=%d, id_aid=%d），没找到「%s」"
-            % (scrolled, scanned, aid_count, id_aid_count, target))
+            "会话列表翻了 %d 屏、共扫过 %d 项（aid=%d, id_aid=%d, 微信=%s, 样本=%s），没找到「%s」"
+            % (scrolled, scanned, aid_count, id_aid_count, wx_ver, sample_str, target))
         return False
 
     def _verify_chat(self, kw: str, display: Optional[str], timeout: float = 12.0) -> bool:
