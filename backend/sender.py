@@ -1221,17 +1221,46 @@ class SendEngine:
         return False
 
     @staticmethod
-    def _match_session_item(it, target: str, want: str, uname: str) -> bool:
+    def _extract_item_names(it) -> List[str]:
+        """提取会话列表项的候选显示名（兼容置顶前缀行或名称在子控件中的情况）。"""
+        raw_name = (getattr(it, "Name", None) or "").strip()
+        if raw_name:
+            lines = [ln.strip() for ln in raw_name.splitlines() if ln.strip()]
+            if not lines:
+                return []
+            if len(lines) >= 2 and lines[0] in ("置顶", "已置顶", "[置顶]", "免打扰", "[免打扰]"):
+                return [lines[1], lines[0]]
+            return [lines[0]]
+        names: List[str] = []
+        if hasattr(it, "GetChildren"):
+            try:
+                for ch in (it.GetChildren() or []):
+                    nm = (getattr(ch, "Name", None) or "").strip()
+                    if nm:
+                        names.append(nm.splitlines()[0].strip())
+            except Exception:
+                pass
+        return names
+
+    @classmethod
+    def _match_session_name(cls, it, target: str, want: str) -> bool:
+        """按显示名匹配会话项（支持短名称归一化）。"""
+        for name in cls._extract_item_names(it):
+            if name == target:
+                return True
+            if want and normalize_name(name) == want:
+                return True
+        return False
+
+    @classmethod
+    def _match_session_item(cls, it, target: str, want: str, uname: str) -> bool:
         """判断单个会话列表项是否匹配目标（提供 uname 时严格校验 AutomationId）。"""
-        aid = it.AutomationId or ""
-        name = (it.Name or "").split("\n")[0].strip()
+        aid = getattr(it, "AutomationId", None) or ""
         if uname:
             return aid == ("session_item_%s" % uname)
-        if aid == ("session_item_%s" % target) or name == target:
+        if aid == ("session_item_%s" % target):
             return True
-        if want:
-            return normalize_name(name) == want
-        return False
+        return cls._match_session_name(it, target, want)
 
     def _click_item_control(self, it, lock: Any) -> bool:
         """点击命中的会话项（主通道 Click，Invoke 仅作兜底）。"""
@@ -1294,45 +1323,75 @@ class SendEngine:
         except Exception:
             pass
 
-        # 先把列表回到顶部再往下找。
-        # 打开会话会让它跳到列表最前，所以每次查找都必须从头开始，
-        # 否则会从上次翻到的位置继续，把靠前的目标漏掉。
-        # 若 lst.SetFocus() 未能从输入框抢回焦点，再用子项聚焦兜底发一次 {Home}。
-        before_home = self._session_snapshot(lst)
-        self._send_key_to_session_list(
-            lst, "{Home}", lock=lock, prefer_child=False,
-            focus_wait=0.15, after_wait=0.5
-        )
-        after_home = self._session_snapshot(lst)
-        if before_home is not None and after_home == before_home:
+        def _scroll_to_top() -> None:
+            # 先把列表回到顶部再往下找。
+            # 打开会话会让它跳到列表最前，所以每次查找都必须从头开始，
+            # 否则会从上次翻到的位置继续，把靠前的目标漏掉。
+            # 若 lst.SetFocus() 未能从输入框抢回焦点，再用子项聚焦兜底发一次 {Home}。
+            before_home = self._session_snapshot(lst)
             self._send_key_to_session_list(
-                lst, "{Home}", lock=lock, prefer_child=True,
-                focus_wait=0.15, after_wait=0.4
+                lst, "{Home}", lock=lock, prefer_child=False,
+                focus_wait=0.15, after_wait=0.5
             )
+            after_home = self._session_snapshot(lst)
+            if before_home is not None and after_home == before_home:
+                self._send_key_to_session_list(
+                    lst, "{Home}", lock=lock, prefer_child=True,
+                    focus_wait=0.15, after_wait=0.4
+                )
 
-        for _round in range(max_scroll + 1):
-            if self.cancelled():
-                self.last_session_error = "已取消"
-                return False
-            try:
-                items = lst.GetChildren()
-            except Exception:
-                self.last_session_error = "读取会话列表失败"
-                return False
-            scanned += len(items)
-            for it in items:
+        def _scan_pass(use_uname: str) -> Tuple[bool, int, int, int, int]:
+            p_scanned = 0
+            p_scrolled = 0
+            p_aid_count = 0
+            p_name_hits = 0
+            _scroll_to_top()
+            for _round in range(max_scroll + 1):
+                if self.cancelled():
+                    self.last_session_error = "已取消"
+                    return False, p_scrolled, p_scanned, p_aid_count, p_name_hits
                 try:
-                    if self._match_session_item(it, target, want, uname):
-                        return self._click_item_control(it, lock)
+                    items = lst.GetChildren()
                 except Exception:
-                    continue
-            if not self._scroll_session_list(lst, lock=lock):
-                break
-            scrolled += 1
-            time.sleep(0.6)
+                    self.last_session_error = "读取会话列表失败"
+                    return False, p_scrolled, p_scanned, p_aid_count, p_name_hits
+                p_scanned += len(items)
+                for it in items:
+                    try:
+                        aid = getattr(it, "AutomationId", None) or ""
+                        if aid.startswith("session_item_"):
+                            p_aid_count += 1
+                        if use_uname and self._match_session_name(it, target, want):
+                            p_name_hits += 1
+                        if self._match_session_item(it, target, want, use_uname):
+                            return self._click_item_control(it, lock), p_scrolled, p_scanned, p_aid_count, p_name_hits
+                    except Exception:
+                        continue
+                if not self._scroll_session_list(lst, lock=lock):
+                    break
+                p_scrolled += 1
+            return False, p_scrolled, p_scanned, p_aid_count, p_name_hits
+
+        ok, scrolled, scanned, aid_count, name_hits = _scan_pass(uname)
+        if ok:
+            return True
+        if self.cancelled() or self.last_session_error in ("已取消", "读取会话列表失败"):
+            return False
+
+        # 微信新版本若不再暴露 session_item_* AutomationId，在确认全列表均无
+        # session_item_*（不破坏重名防护）且显示名曾命中时，回退按显示名精确点开。
+        if uname and aid_count == 0 and name_hits > 0:
+            ok2, sc2, sn2, _, _ = _scan_pass("")
+            scrolled += sc2
+            scanned += sn2
+            if ok2:
+                return True
+            if self.cancelled() or self.last_session_error in ("已取消", "读取会话列表失败"):
+                return False
+
         self.last_session_error = (
-            "会话列表翻了 %d 屏、共扫过 %d 项，没找到「%s」"
-            % (scrolled, scanned, target))
+            "会话列表翻了 %d 屏、共扫过 %d 项（aid=%d），没找到「%s」"
+            % (scrolled, scanned, aid_count, target))
         return False
 
     def _verify_chat(self, kw: str, display: Optional[str], timeout: float = 12.0) -> bool:

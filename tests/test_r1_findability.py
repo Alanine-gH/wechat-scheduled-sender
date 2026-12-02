@@ -677,6 +677,23 @@ class TestSenderOpenChatAndPlanner(unittest.TestCase):
             self.assertEqual(lst.pagedown_calls, 2)
             self.assertEqual(lst.item2.clicked, 1)
 
+    def test_username_fallback_when_no_session_aid_exposed_and_pinned_prefix(self):
+        # 模拟新版微信不再暴露 session_item_* AutomationId，且带「置顶」前缀行
+        it_other = _FakeSessionItem("", "普通群\n10:00")
+        it_target = _FakeSessionItem("", "置顶\n文件传输助手\n09:40")
+        lst = _FakeSessionList([it_other, it_target])
+        root = _FakeRoot(lst, chat_name="")
+        eng = self._make_bare_engine(root=root)
+
+        with mock.patch.object(sender_mod.auto, "SendKeys"), \
+             mock.patch.object(sender_mod.time, "sleep"), \
+             mock.patch.object(eng, "_verify_chat", return_value=True):
+            ok, err = eng.open_chat("文件传输助手", display="文件传输助手", username="filehelper")
+            self.assertTrue(ok, err)
+            self.assertEqual(err, "")
+            self.assertEqual(it_other.clicked, 0)
+            self.assertEqual(it_target.clicked, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
