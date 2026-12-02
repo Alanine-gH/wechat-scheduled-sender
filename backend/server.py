@@ -1763,6 +1763,18 @@ class Handler(BaseHTTPRequestHandler):
                 ))
             if p == "/api/logs/download":
                 return self._download_logs_zip()
+            if p == "/api/eula":
+                eula_path = os.path.join(DATA_DIR, "eula_accepted.json")
+                accepted = False
+                info = {}
+                try:
+                    if os.path.isfile(eula_path):
+                        with open(eula_path, "r", encoding="utf-8") as f:
+                            info = json.load(f) or {}
+                        accepted = bool(info.get("accepted"))
+                except Exception:
+                    accepted = False
+                return self._json({"ok": True, "accepted": accepted, **info})
             if p.startswith("/shots/"):
                 rel = os.path.normpath(p[len("/shots/"):]).replace("..", "")
                 return self._file(os.path.join(SHOT_DIR, rel), "image/png")
@@ -2461,6 +2473,17 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/dev/clear":
                 DEV_DIAG.clear()
                 return self._json({"ok": True})
+            if p == "/api/eula/accept":
+                os.makedirs(DATA_DIR, exist_ok=True)
+                eula_path = os.path.join(DATA_DIR, "eula_accepted.json")
+                payload = {
+                    "accepted": True,
+                    "accepted_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "version": APP_VERSION or "dev",
+                }
+                with open(eula_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                return self._json({"ok": True, **payload})
 
             return self._send(404, b"not found", "text/plain; charset=utf-8")
         except Exception as exc:

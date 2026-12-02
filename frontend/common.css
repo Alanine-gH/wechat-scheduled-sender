@@ -93,3 +93,36 @@ textarea{min-height:120px;resize:vertical;line-height:1.55;font-family:inherit}
   background:#17181b;color:#fff;padding:10px 16px;border-radius:11px;font-size:13px;
   opacity:0;pointer-events:none;transition:opacity .3s var(--ease),transform .3s var(--ease);z-index:99}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+/* 设置项 ? 说明角标（悬停或聚焦即显示详细说明） */
+.slabel-row{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap}
+.qtip{position:relative;display:inline-flex;align-items:center;justify-content:center;
+  width:16px;height:16px;border-radius:999px;background:#eef2ff;color:#4f46e5;
+  border:1px solid #c7d2fe;font-size:11px;font-weight:700;cursor:help;
+  line-height:1;flex:none;user-select:none}
+.qtip:hover,.qtip:focus{background:#4f46e5;color:#fff;outline:none}
+.qpop{display:none;position:absolute;left:22px;top:-6px;z-index:80;
+  width:310px;max-width:72vw;padding:10px 12px;border-radius:10px;
+  background:#1e293b;color:#f8fafc;font-size:12px;font-weight:400;
+  line-height:1.6;white-space:pre-line;box-shadow:0 12px 28px rgba(15,23,42,.24);
+  pointer-events:none;text-align:left}
+.qtip:hover .qpop,.qtip:focus .qpop{display:block}
+@media(max-width:720px){
+  .qpop{left:-8px;top:22px;width:270px}
+}
+
+/* 次要设置折叠组 */
+.ssec-head{margin:22px 0 6px;font-size:12.5px;color:#64748b;font-weight:600;letter-spacing:.2px}
+details.sgroup{padding:12px 16px}
+details.sgroup>summary{list-style:none;cursor:pointer;display:flex;align-items:center;
+  justify-content:space-between;font-size:12.5px;font-weight:650;color:#1f2937}
+details.sgroup>summary::-webkit-details-marker{display:none}
+details.sgroup>summary .smeta{font-size:11.5px;font-weight:400;color:#64748b}
+details.sgroup[open]>summary{padding-bottom:8px;border-bottom:1px solid #f1f3f7;margin-bottom:4px}
+
+/* 支持作者与交流群 */
+.qr-grid{display:flex;gap:18px;flex-wrap:wrap;margin-top:12px}
+.qr-card{flex:1;min-width:160px;max-width:220px;background:#f8fafc;border:1px solid var(--line);
+  border-radius:10px;padding:10px;text-align:center}
+.qr-card img{width:100%;max-width:180px;height:auto;border-radius:8px;display:block;margin:0 auto}
+.qr-card .qr-cap{font-size:12px;color:var(--ink2);margin-top:6px;font-weight:600}

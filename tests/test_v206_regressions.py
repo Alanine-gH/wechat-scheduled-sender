@@ -1038,6 +1038,27 @@ class TestServerDualWeChatAndAutoRunRegressions(unittest.TestCase):
             env_txt = zf.read("env_summary.txt").decode("utf-8")
             self.assertIn("wechat_version: 4.2.0.53", env_txt)
 
+    def test_eula_and_settings_schema_primary_and_desc(self):
+        import settings as settings_mod
+        desc_res = settings_mod.describe(self.data_dir)
+        groups = desc_res["groups"]
+        self.assertTrue(len(groups) >= 4)
+        self.assertTrue(all(g.get("primary") for g in groups[:4]))
+        self.assertTrue(all(not g.get("primary") for g in groups[4:]))
+        for g in groups:
+            for item in g["items"]:
+                self.assertTrue((item.get("desc") or "").strip(), f"Missing desc for {item['key']}")
+
+        c0, r0 = self._req("GET", "/api/eula")
+        self.assertEqual(c0, 200)
+        self.assertFalse(r0.get("accepted"))
+        c1, r1 = self._req("POST", "/api/eula/accept", {})
+        self.assertEqual(c1, 200)
+        self.assertTrue(r1.get("accepted"))
+        c2, r2 = self._req("GET", "/api/eula")
+        self.assertEqual(c2, 200)
+        self.assertTrue(r2.get("accepted"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -80,11 +80,9 @@
       改完点顶部的「保存全部改动」，再点这里的检测确认。</p>
   </div>
 
-  <h2 style="font-size:14px;margin:26px 0 6px;font-weight:600">自动运行</h2>
-  <p class="hint" style="margin-top:0">把主界面勾选的群/好友存成自动任务，
-    程序常驻时到点自动执行，不用每天手动点。</p>
-
-  <div class="card rise" style="animation-delay:.1s">
+  <details class="card rise" style="animation-delay:.1s;margin-top:16px">
+    <summary style="cursor:pointer;font-size:14px;font-weight:600">自动运行 <small style="font-weight:400;color:#64748b">（点击展开 · 保存自动任务与开机自启）</small></summary>
+    <p class="hint" style="margin:8px 0 10px">把主界面勾选的群/好友存成自动任务，程序常驻时到点自动执行，不用每天手动点。</p>
     <div class="row" style="margin-bottom:10px">
       <button class="btn primary" id="saveAutoTargets" type="button">把主界面的选择存为自动任务</button>
       <button class="btn" id="autoRunNow" type="button">立刻跑一轮</button>
@@ -102,13 +100,11 @@
     </div>
     <p class="hint" style="margin:6px 0 0">自动运行要生效，程序得先在跑。
       勾上这个才算真正无人值守——否则每天还得手动开一次程序。</p>
-  </div>
+  </details>
 
-  <h2 style="font-size:14px;margin:26px 0 6px;font-weight:600">备份与恢复</h2>
-  <p class="hint" style="margin-top:0">把配置、文案、线索打成一个 zip。
-    恢复前会<b>自动快照当前状态</b>，恢复错了可以退回。</p>
-
-  <div class="card rise" style="animation-delay:.15s">
+  <details class="card rise" style="animation-delay:.15s;margin-top:12px">
+    <summary style="cursor:pointer;font-size:14px;font-weight:600">备份与恢复 <small style="font-weight:400;color:#64748b">（点击展开 · 配置打包备份与清理）</small></summary>
+    <p class="hint" style="margin:8px 0 10px">把配置、文案、线索打成一个 zip。恢复前会<b>自动快照当前状态</b>，恢复错了可以退回。</p>
     <div class="row" style="margin-bottom:10px">
       <button class="btn primary" id="backupNow" type="button">立即备份</button>
       <button class="btn" id="reloadBackups" type="button">刷新备份列表</button>
@@ -116,6 +112,26 @@
       <span class="pill" id="backupMsg">–</span>
     </div>
     <div class="preview" id="backupBox" style="display:none"></div>
+  </details>
+
+  <h2 style="font-size:14px;margin:26px 0 6px;font-weight:600">支持作者与交流群</h2>
+  <p class="hint" style="margin-top:0">免费开源工具，欢迎加入交流群反馈问题、获取更新，或扫码请作者喝杯咖啡。</p>
+
+  <div class="card rise" style="animation-delay:.2s" id="supportCard">
+    <div style="font-size:13px;line-height:1.8">
+      <div><b>QQ 交流群：</b><code>1127649739</code></div>
+      <div><b>加群链接：</b><a href="https://qm.qq.com/q/kemAO19mBG" target="_blank" rel="noopener noreferrer" style="color:#2563eb;text-decoration:underline">点击链接加入群聊【丙氨酸喵的小店】：https://qm.qq.com/q/kemAO19mBG</a></div>
+    </div>
+    <div class="qr-grid">
+      <div class="qr-card">
+        <img src="assets/pay-wechat.jpg" alt="微信支付支持作者">
+        <div class="qr-cap">微信支付 · 支持作者</div>
+      </div>
+      <div class="qr-card">
+        <img src="assets/pay-alipay.jpg" alt="支付宝支持作者">
+        <div class="qr-cap">支付宝 · 支持作者</div>
+      </div>
+    </div>
   </div>
 
   <div style="margin-top:28px"></div>

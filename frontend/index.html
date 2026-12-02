@@ -694,6 +694,69 @@
 
 <div class="toast" id="toast"></div>
 
+<style>
+  #eulaModal{position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,.62);
+    backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;padding:18px}
+  #eulaModal.show{display:flex}
+  .eula-box{width:min(680px,96vw);max-height:90vh;background:#fff;border-radius:14px;
+    border:1px solid var(--line);box-shadow:0 24px 60px rgba(15,23,42,.32);
+    display:flex;flex-direction:column;overflow:hidden}
+  .eula-head{padding:16px 20px 12px;border-bottom:1px solid var(--line);background:#f8fafc}
+  .eula-head h3{margin:0;font-size:16px;font-weight:700;color:#0f172a}
+  .eula-head p{margin:4px 0 0;font-size:12px;color:#64748b}
+  .eula-body{padding:16px 20px;overflow-y:auto;max-height:56vh;font-size:13px;line-height:1.75;color:#334155}
+  .eula-body h4{margin:14px 0 6px;font-size:13.5px;color:#0f172a}
+  .eula-body h4:first-child{margin-top:0}
+  .eula-body ul{margin:4px 0 8px 18px;padding:0}
+  .eula-foot{padding:12px 20px;border-top:1px solid var(--line);background:#f8fafc;
+    display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .eula-status{font-size:12px;color:#b45309;font-weight:600}
+  .eula-status.ok{color:#059669}
+</style>
+<div id="eulaModal" role="dialog" aria-modal="true" aria-labelledby="eulaTitle">
+  <div class="eula-box">
+    <div class="eula-head">
+      <h3 id="eulaTitle">用户须知、隐私协议与支持作者</h3>
+      <p>首次使用请完整下拉阅读到底部并等待 10 秒，确认后即可进入软件</p>
+    </div>
+    <div class="eula-body" id="eulaBody">
+      <h4>一、隐私协议</h4>
+      <ul>
+        <li><b>纯本地运行：</b>本软件所有功能（包括读取本地微信通讯录、消息发送、发送校验、日志与截图存档）均在您自己的电脑本地执行。</li>
+        <li><b>零数据上传：</b>本软件绝不收集、存储或向任何外部服务器上传您的微信账号、联系人列表、聊天内容、图片/文件素材或本机密钥。</li>
+        <li><b>脱敏诊断说明：</b>「开发者诊断面板」与「下载排查日志」仅在您主动点击排查时生成本地文件或剪贴板文本，由您自行决定是否发送给开发者。</li>
+      </ul>
+      <h4>二、用户须知与免责声明</h4>
+      <ul>
+        <li><b>合规使用：</b>请严格遵守《中华人民共和国网络安全法》及微信平台相关规范，仅用于合法合规的日常办公通知与客户服务，严禁用于发送垃圾广告、骚扰、诈骗或违法违规信息。</li>
+        <li><b>操作提示：</b>软件通过 Windows 辅助功能（UIA）模拟人工操作微信，发送期间请保持微信窗口可用，合理设置发送间隔与单日/单周限额，避免高频发送触发平台风控。</li>
+        <li><b>开源免费：</b>本软件为免费开源工具，按「现状」提供。因违规使用、环境差异或第三方软件改版导致的账号限制或业务损失，由使用者自行承担。</li>
+      </ul>
+      <h4>三、支持作者与交流群</h4>
+      <p style="margin:4px 0">欢迎加入 QQ 交流群反馈问题、获取新版动态，或请作者喝杯咖啡支持持续维护：</p>
+      <div style="background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0">
+        <div><b>QQ 交流群：</b><code>1127649739</code></div>
+        <div><b>加群链接：</b><a href="https://qm.qq.com/q/kemAO19mBG" target="_blank" rel="noopener noreferrer" style="color:#2563eb;text-decoration:underline">点击链接加入群聊【丙氨酸喵的小店】：https://qm.qq.com/q/kemAO19mBG</a></div>
+      </div>
+      <div class="qr-grid">
+        <div class="qr-card">
+          <img src="assets/pay-wechat.jpg" alt="微信支付支持作者">
+          <div class="qr-cap">微信支付 · 支持作者</div>
+        </div>
+        <div class="qr-card">
+          <img src="assets/pay-alipay.jpg" alt="支付宝支持作者">
+          <div class="qr-cap">支付宝 · 支持作者</div>
+        </div>
+      </div>
+      <p class="hint" style="margin:12px 0 0;text-align:center">—— 已阅读至协议底部 ——</p>
+    </div>
+    <div class="eula-foot">
+      <span class="eula-status" id="eulaStatus">请下拉阅读到底部（还需 10 秒）</span>
+      <button class="btn primary" id="eulaAcceptBtn" type="button" disabled>我已阅读并同意，进入软件</button>
+    </div>
+  </div>
+</div>
+
 <script src="common.js"></script>
 <script src="msel.js"></script>
 <script>
@@ -2964,6 +3027,67 @@ try{
   if(localStorage.getItem('wcs_dev_mode') === '1') setDevMode(true);
 }catch(_){}
 
+/* ---------- 首次安装用户须知 / 隐私协议弹窗 ---------- */
+async function checkFirstRunEula(){
+  try{
+    if(localStorage.getItem('wcs_eula_v1') === '1') return;
+  }catch(_){}
+  let accepted = false;
+  try{
+    const r = await api('/api/eula');
+    accepted = !!(r && r.accepted);
+  }catch(_){}
+  if(accepted){
+    try{ localStorage.setItem('wcs_eula_v1', '1'); }catch(_){}
+    return;
+  }
+  const modal = $('eulaModal');
+  const body = $('eulaBody');
+  const statusEl = $('eulaStatus');
+  const btn = $('eulaAcceptBtn');
+  if(!modal || !body || !btn) return;
+  modal.classList.add('show');
+  let remain = 10;
+  let scrolledBottom = false;
+  const checkBottom = ()=>{
+    if(body.scrollTop + body.clientHeight >= body.scrollHeight - 16){
+      scrolledBottom = true;
+    }
+  };
+  const refresh = ()=>{
+    checkBottom();
+    if(remain <= 0 && scrolledBottom){
+      btn.disabled = false;
+      statusEl.textContent = '已满足阅读要求，可以进入软件';
+      statusEl.classList.add('ok');
+    }else if(remain > 0 && !scrolledBottom){
+      statusEl.textContent = `请下拉阅读到底部（还需 ${remain} 秒）`;
+    }else if(remain > 0){
+      statusEl.textContent = `已到底部，请等待倒计时结束（还需 ${remain} 秒）`;
+    }else{
+      statusEl.textContent = '倒计时已结束，请将协议下拉到底部';
+    }
+  };
+  body.addEventListener('scroll', refresh);
+  refresh();
+  const timer = setInterval(()=>{
+    remain = Math.max(0, remain - 1);
+    refresh();
+    if(remain <= 0) clearInterval(timer);
+  }, 1000);
+  btn.addEventListener('click', async ()=>{
+    if(btn.disabled) return;
+    btn.disabled = true;
+    try{
+      await api('/api/eula/accept', {method:'POST',
+        headers:{'Content-Type':'application/json'}, body:'{}'});
+    }catch(_){}
+    try{ localStorage.setItem('wcs_eula_v1', '1'); }catch(_){}
+    clearInterval(timer);
+    modal.classList.remove('show');
+  });
+}
+
 /* ---------- 启动 ---------- */
 async function loadPaths(){
   try{
@@ -2997,6 +3121,7 @@ async function loadPaths(){
     loadAppInfo().catch(()=>{});
     myLoadCfg().catch(()=>{});
     initDataRoot().catch(()=>{});
+    checkFirstRunEula().catch(()=>{});
     setTimeout(()=>{ checkUpdateNow(false); }, 5000);
   }catch(e){
     console.error('[wcs] 初始化失败: ' + (e && e.message));

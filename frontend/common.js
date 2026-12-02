@@ -57,6 +57,10 @@ let settingsSchema = [];
 
 function settingsField(s){
   const id = 'set_' + s.key;
+  const tipText = s.desc || s.help || '';
+  const qbadge = tipText
+    ? `<span class="qtip" tabindex="0" aria-label="说明">?<span class="qpop">${escapeHtml(tipText)}</span></span>`
+    : '';
   const help = s.help ? `<div class="k" style="margin-top:2px">${escapeHtml(s.help)}</div>` : '';
   let ctl = '';
   if(s.type === 'bool'){
@@ -82,7 +86,7 @@ function settingsField(s){
       value="${escapeHtml(s.value)}" style="width:190px">`;
   }
   return `<div class="srow">
-    <div class="slabel">${escapeHtml(s.label)}${help}</div>
+    <div class="slabel"><div class="slabel-row"><span>${escapeHtml(s.label)}</span>${qbadge}</div>${help}</div>
     <div class="sctl">${ctl}</div></div>`;
 }
 
@@ -91,11 +95,25 @@ function renderSettings(d){
   (d.groups || []).forEach(g => g.items.forEach(s => settingsSchema.push(s)));
   const box = $('settingsBox');
   if(!box) return;
-  box.innerHTML = (d.groups || []).map(g => `
+  const groups = d.groups || [];
+  const primary = groups.filter(g => g.primary !== false);
+  const secondary = groups.filter(g => g.primary === false);
+  const renderPrimary = g => `
     <div class="sgroup">
       <div class="sgtitle">${escapeHtml(g.name)}</div>
       ${g.items.map(settingsField).join('')}
-    </div>`).join('');
+    </div>`;
+  const renderSecondary = g => `
+    <details class="sgroup">
+      <summary><span>${escapeHtml(g.name)}</span><span class="smeta">${g.items.length} 项设置 · 点击展开</span></summary>
+      ${g.items.map(settingsField).join('')}
+    </details>`;
+  let html = primary.map(renderPrimary).join('');
+  if(secondary.length){
+    html += `<div class="ssec-head">次要与高级设置（默认折叠，按需展开）</div>`;
+    html += secondary.map(renderSecondary).join('');
+  }
+  box.innerHTML = html;
   const msg = $('settingsMsg');
   if(msg) msg.textContent = `共 ${settingsSchema.length} 项设置`;
 }
