@@ -694,6 +694,27 @@ class TestSenderOpenChatAndPlanner(unittest.TestCase):
             self.assertEqual(it_other.clicked, 0)
             self.assertEqual(it_target.clicked, 1)
 
+    def test_display_name_aid_matches_when_username_is_chatroom_or_wxid(self):
+        # 微信 4.2.x 实测：aid 为 session_item_<显示名>，而非 session_item_<@chatroom/wxid_>
+        it1 = _FakeSessionItem("session_item_普通群1", "普通群1\n10:00")
+        it2 = _FakeSessionItem("session_item_普通群2", "普通群2\n09:55")
+        it3 = _FakeSessionItem("session_item_测试群5", "测试群5\n09:50")
+        lst = _FakeSessionList([it1, it2, it3])
+        root = _FakeRoot(lst, chat_name="")
+        eng = self._make_bare_engine(root=root)
+
+        with mock.patch.object(sender_mod.auto, "SendKeys") as m_keys, \
+             mock.patch.object(sender_mod.time, "sleep"), \
+             mock.patch.object(eng, "_verify_chat", return_value=True):
+            ok, err = eng.open_chat("测试群5", display="测试群5", username="55213456789@chatroom")
+            self.assertTrue(ok, err)
+            self.assertEqual(err, "")
+            self.assertEqual(it3.clicked, 1)
+            # 快路径在当前页直接命中，不需要发 Home/PageDown
+            sent_keys = [c.args[0] for c in m_keys.call_args_list if c.args]
+            self.assertNotIn("{Home}", sent_keys)
+            self.assertNotIn("{PageDown}", sent_keys)
+
 
 if __name__ == "__main__":
     unittest.main()

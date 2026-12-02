@@ -2315,6 +2315,11 @@ class Handler(BaseHTTPRequestHandler):
 
                     # 先做联系人可查性与存在性预检（在 find_wechat_window 之前，保证无窗口环境也能拦截）
                     extracted = _extract_plan_targets(plan)
+                    if not extracted:
+                        return _fail_start({
+                            "ok": False,
+                            "error": "计划中没有可发送的消息条目（请先确认已填写消息内容并生成计划）",
+                        }, 400)
 
                     filter_invalid = bool(body.get("filter_invalid", False))
                     val = contacts_mod.validate_contacts(

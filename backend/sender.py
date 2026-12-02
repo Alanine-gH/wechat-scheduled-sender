@@ -205,7 +205,17 @@ def find_wechat_windows(
 
     win32gui.EnumWindows(_cb, None)
     found.sort(key=lambda item: (-item["area"], item["hwnd"]))
-    return found
+    # 同一微信进程（pid > 0）只保留面积最大的主窗口，避免独立聊天窗等子窗口被当成多个在线实例
+    deduped: List[Dict[str, Any]] = []
+    seen_pids: set = set()
+    for item in found:
+        pid = item.get("pid", 0)
+        if pid and pid > 0:
+            if pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+        deduped.append(item)
+    return deduped
 
 
 def find_wechat_window(restore: bool = True, lock: Any = None) -> Optional[int]:
@@ -1252,6 +1262,18 @@ class SendEngine:
                 return True
         return False
 
+    @staticmethod
+    def _is_id_suffix(val: str) -> bool:
+        """判断字符串是否像微信内部账号 ID（wxid_ / gh_ / @chatroom / @openim / filehelper）。"""
+        s = (val or "").strip()
+        if not s:
+            return False
+        return (
+            s.startswith(("wxid_", "gh_"))
+            or s.endswith(("@chatroom", "@openim"))
+            or s == "filehelper"
+        )
+
     @classmethod
     def _match_session_item(cls, it, target: str, want: str, uname: str) -> bool:
         """判断单个会话列表项是否匹配目标（提供 uname 时严格校验 AutomationId）。"""
@@ -1311,12 +1333,26 @@ class SendEngine:
         scrolled = 0
         lock = self._lock()
 
+        def _page_uses_display_aid(items_list, req_uname: str) -> bool:
+            """微信 4.2.x 的 AutomationId 往往是 session_item_<显示名> 而非 wxid/@chatroom。
+            若当前页已有 >=3 个 session_item_* 且后缀全不是内部 ID，说明本版本用显示名作 aid。
+            """
+            if not self._is_id_suffix(req_uname):
+                return False
+            s_aids = []
+            for item in (items_list or []):
+                a = getattr(item, "AutomationId", None) or ""
+                if a.startswith("session_item_"):
+                    s_aids.append(a[len("session_item_"):])
+            return len(s_aids) >= 3 and not any(self._is_id_suffix(suf) for suf in s_aids)
+
         # 快路径：若目标已经在当前可见列表项中，直接点开，省去 Home 滚顶等待
         try:
             visible_items = lst.GetChildren() or []
+            fast_uname = "" if _page_uses_display_aid(visible_items, uname) else uname
             for it in visible_items:
                 try:
-                    if self._match_session_item(it, target, want, uname):
+                    if self._match_session_item(it, target, want, fast_uname):
                         return self._click_item_control(it, lock)
                 except Exception:
                     continue
@@ -1340,48 +1376,58 @@ class SendEngine:
                     focus_wait=0.15, after_wait=0.4
                 )
 
-        def _scan_pass(use_uname: str) -> Tuple[bool, int, int, int, int]:
+        def _scan_pass(use_uname: str) -> Tuple[bool, int, int, int, int, int]:
             p_scanned = 0
             p_scrolled = 0
             p_aid_count = 0
+            p_id_aid_count = 0
             p_name_hits = 0
             _scroll_to_top()
             for _round in range(max_scroll + 1):
                 if self.cancelled():
                     self.last_session_error = "已取消"
-                    return False, p_scrolled, p_scanned, p_aid_count, p_name_hits
+                    return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits
                 try:
                     items = lst.GetChildren()
                 except Exception:
                     self.last_session_error = "读取会话列表失败"
-                    return False, p_scrolled, p_scanned, p_aid_count, p_name_hits
+                    return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits
                 p_scanned += len(items)
+                page_uname = (
+                    "" if (use_uname and p_id_aid_count == 0 and _page_uses_display_aid(items, use_uname))
+                    else use_uname
+                )
                 for it in items:
                     try:
                         aid = getattr(it, "AutomationId", None) or ""
                         if aid.startswith("session_item_"):
                             p_aid_count += 1
+                            if self._is_id_suffix(aid[len("session_item_"):]):
+                                p_id_aid_count += 1
                         if use_uname and self._match_session_name(it, target, want):
                             p_name_hits += 1
-                        if self._match_session_item(it, target, want, use_uname):
-                            return self._click_item_control(it, lock), p_scrolled, p_scanned, p_aid_count, p_name_hits
+                        if self._match_session_item(it, target, want, page_uname):
+                            return (
+                                self._click_item_control(it, lock),
+                                p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits,
+                            )
                     except Exception:
                         continue
                 if not self._scroll_session_list(lst, lock=lock):
                     break
                 p_scrolled += 1
-            return False, p_scrolled, p_scanned, p_aid_count, p_name_hits
+            return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits
 
-        ok, scrolled, scanned, aid_count, name_hits = _scan_pass(uname)
+        ok, scrolled, scanned, aid_count, id_aid_count, name_hits = _scan_pass(uname)
         if ok:
             return True
         if self.cancelled() or self.last_session_error in ("已取消", "读取会话列表失败"):
             return False
 
-        # 微信新版本若不再暴露 session_item_* AutomationId，在确认全列表均无
-        # session_item_*（不破坏重名防护）且显示名曾命中时，回退按显示名精确点开。
-        if uname and aid_count == 0 and name_hits > 0:
-            ok2, sc2, sn2, _, _ = _scan_pass("")
+        # 若整轮扫描均未出现内部 ID 形态的 session_item_*（包括完全无 aid 或 aid 为显示名），
+        # 且显示名曾命中目标，则回退按显示名精确点开，不破坏重名防护。
+        if uname and id_aid_count == 0 and name_hits > 0:
+            ok2, sc2, sn2, _, _, _ = _scan_pass("")
             scrolled += sc2
             scanned += sn2
             if ok2:
@@ -1390,8 +1436,8 @@ class SendEngine:
                 return False
 
         self.last_session_error = (
-            "会话列表翻了 %d 屏、共扫过 %d 项（aid=%d），没找到「%s」"
-            % (scrolled, scanned, aid_count, target))
+            "会话列表翻了 %d 屏、共扫过 %d 项（aid=%d, id_aid=%d），没找到「%s」"
+            % (scrolled, scanned, aid_count, id_aid_count, target))
         return False
 
     def _verify_chat(self, kw: str, display: Optional[str], timeout: float = 12.0) -> bool:
