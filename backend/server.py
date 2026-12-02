@@ -2301,9 +2301,17 @@ class Handler(BaseHTTPRequestHandler):
                          if account else "任务已在运行中"},
                         409)
                 reserved = True
+
+                def _fail_start(payload: Dict[str, Any], status: int = 400):
+                    nonlocal reserved
+                    if reserved:
+                        RT.release_reserve(account)
+                        reserved = False
+                    return self._json(payload, status)
+
                 try:
                     if not isinstance(plan, dict) or not (plan.get("assignments") or plan.get("events")):
-                        return self._json({"ok": False, "error": "计划为空"}, 400)
+                        return _fail_start({"ok": False, "error": "计划为空"}, 400)
 
                     # 先做联系人可查性与存在性预检（在 find_wechat_window 之前，保证无窗口环境也能拦截）
                     extracted = _extract_plan_targets(plan)
@@ -2315,13 +2323,13 @@ class Handler(BaseHTTPRequestHandler):
                         check_live_uia=bool(body.get("check_live", False)),
                     )
                     if val["invalid"] and not filter_invalid:
-                        return self._json({
+                        return _fail_start({
                             "ok": False,
                             "error": val["summary"],
                             "invalid": val["invalid"],
                         }, 400)
                     if not val["valid"]:
-                        return self._json({
+                        return _fail_start({
                             "ok": False,
                             "error": "过滤无效联系人后计划为空",
                             "invalid": val["invalid"],
@@ -2330,7 +2338,7 @@ class Handler(BaseHTTPRequestHandler):
 
                     plan, has_items = _prune_plan_targets(plan, val)
                     if not has_items:
-                        return self._json({
+                        return _fail_start({
                             "ok": False,
                             "error": "过滤无效联系人后计划为空",
                             "invalid": val["invalid"],
@@ -2341,7 +2349,7 @@ class Handler(BaseHTTPRequestHandler):
                     if live is None:
                         msg = ("未找到%s的微信窗口，请先登录微信"
                                % ("账号 %s " % account if account else "微信"))
-                        return self._json({"ok": False, "error": msg}, 400)
+                        return _fail_start({"ok": False, "error": msg}, 400)
                     RT.plan = plan
                     reserved = False
                     ok_spawn = _spawn_account_thread(plan, account)

@@ -631,6 +631,52 @@ class TestSenderOpenChatAndPlanner(unittest.TestCase):
         self.assertEqual(main_usernames, ["wxid_dup1", "wxid_dup2"])
         self.assertEqual(hook_usernames, ["wxid_dup1", "wxid_dup2"])
 
+    def test_scroll_session_list_retries_on_dropped_pagedown(self):
+        class _PagedSessionList:
+            def __init__(self):
+                self.page = 0
+                self.pagedown_calls = 0
+                self.item0 = _FakeSessionItem("session_item_a", "A\n10:00")
+                self.item1 = _FakeSessionItem("session_item_b", "B\n09:50")
+                self.item1.SetFocus = self._on_child_focus
+                self.item2 = _FakeSessionItem("session_item_111", "111\u200b\n09:40")
+                self.child_focused_before_retry = False
+
+            def _on_child_focus(self):
+                if self.pagedown_calls >= 1:
+                    self.child_focused_before_retry = True
+
+            def Exists(self, _t=0.3):
+                return True
+
+            def SetFocus(self):
+                return None
+
+            def GetChildren(self):
+                if self.page == 0:
+                    return [self.item0, self.item1]
+                return [self.item2]
+
+        lst = _PagedSessionList()
+        root = _FakeRoot(lst, chat_name="")
+        eng = self._make_bare_engine(root=root)
+
+        def _fake_send_keys(key, **_kw):
+            # 模拟第一次 PageDown 失焦没翻动，子项 SetFocus 后第二次 PageDown 才翻动
+            if key == "{PageDown}":
+                lst.pagedown_calls += 1
+                if lst.pagedown_calls >= 2 and lst.child_focused_before_retry:
+                    lst.page = 1
+
+        with mock.patch.object(sender_mod.auto, "SendKeys", side_effect=_fake_send_keys), \
+             mock.patch.object(sender_mod.time, "sleep"), \
+             mock.patch.object(eng, "_verify_chat", return_value=True):
+            ok, err = eng.open_chat("111")
+            self.assertTrue(ok, err)
+            self.assertEqual(err, "")
+            self.assertEqual(lst.pagedown_calls, 2)
+            self.assertEqual(lst.item2.clicked, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

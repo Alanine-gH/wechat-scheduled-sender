@@ -1031,6 +1031,9 @@ class SendEngine:
                 self.last_open_error = None
                 return True, ""
 
+            # 清掉可能遮挡会话列表的搜索浮层（没有浮层时不会按 Esc）
+            self._escape_panels(2)
+
             # 1) 会话列表里直接命中（唯一可靠路径，见下方说明）
             clicked = self._click_session_item(kw, username=uname)
             if clicked:
@@ -1087,55 +1090,189 @@ class SendEngine:
             return None
         return best[2]
 
+    @staticmethod
+    def _session_snapshot(lst) -> Optional[List[Tuple[str, str]]]:
+        """抓取会话列表当前可见子项的 (AutomationId, Name) 快照，用于判断翻页是否生效。"""
+        try:
+            return [
+                (getattr(c, "AutomationId", "") or "", getattr(c, "Name", "") or "")
+                for c in (lst.GetChildren() or [])
+            ]
+        except Exception:
+            return None
+
+    def _focus_session_list(self, lst, lock: Any = None, prefer_child: bool = False) -> bool:
+        """确保键盘焦点真正落到会话列表上，避免 Home/PageDown 发进聊天输入框。"""
+        child = None
+        if prefer_child:
+            try:
+                children = lst.GetChildren() or []
+                if children:
+                    child = children[-1]
+            except Exception:
+                child = None
+        with _resolve_lock(lock):
+            self._reassert_foreground()
+            if child is not None and hasattr(child, "SetFocus"):
+                try:
+                    child.SetFocus()
+                    return True
+                except Exception:
+                    pass
+            try:
+                lst.SetFocus()
+                return True
+            except Exception:
+                pass
+            if not prefer_child:
+                try:
+                    children = lst.GetChildren() or []
+                    if children and hasattr(children[0], "SetFocus"):
+                        children[0].SetFocus()
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _send_key_to_session_list(self, lst, key: str, lock: Any = None,
+                                  prefer_child: bool = False,
+                                  focus_wait: float = 0.15,
+                                  after_wait: float = 0.7) -> bool:
+        if not self._focus_session_list(lst, lock=lock, prefer_child=prefer_child):
+            return False
+        time.sleep(focus_wait)
+        with _resolve_lock(lock):
+            self._reassert_foreground()
+            try:
+                auto.SendKeys(key, waitTime=0.1)
+            except Exception:
+                return False
+        time.sleep(after_wait)
+        return True
+
+    def _wheel_scroll_session_list(self, lst, lock: Any = None) -> bool:
+        """把鼠标移到会话列表中心再滚轮向下翻页，作为 PageDown 失焦时的兜底。"""
+        try:
+            rect = getattr(lst, "BoundingRectangle", None)
+            if rect is None:
+                return False
+            cx = int((rect.left + rect.right) / 2)
+            cy = int((rect.top + rect.bottom) / 2)
+            if cx <= 0 or cy <= 0:
+                return False
+        except Exception:
+            return False
+        with _resolve_lock(lock):
+            self._reassert_foreground()
+            try:
+                if hasattr(auto, "SetCursorPos"):
+                    auto.SetCursorPos(cx, cy)
+                if hasattr(auto, "WheelDown"):
+                    auto.WheelDown(5, waitTime=0.1)
+                    return True
+            except Exception:
+                return False
+        return False
+
     def _scroll_session_list(self, lst, lock: Any = None) -> bool:
         """把会话列表往下翻一屏（返回是否翻动了）。
 
         实测（微信 4.2.0.11）：
           * 会话列表**不提供 ScrollPattern**（`GetScrollPattern()` 返回 None）；
-          * 滚轮**不可靠** —— 它依赖鼠标当前位置，第一次之后就失效
-            （实测连滚 14 次列表纹丝不动）；
-          * **列表获焦后按 PageDown 可以稳定翻页** —— 这是唯一稳定的方式。
-        所以这里用键盘翻页，不依赖坐标、也不依赖滚轮。
-
-        锁纪律：SetFocus / SendKeys 各自短临界区，翻页静置 0.7s 在锁外。
+          * 滚轮在未把鼠标移到列表上时不可靠；
+          * **列表获焦后按 PageDown 可以稳定翻页**，但偶发失焦或渲染慢时单次
+            PageDown 可能未翻动，因此这里加入「延迟复查 + 子项聚焦重试 + 定位滚轮兜底」，
+            避免单次丢键直接误判为到底而提前结束扫描。
         """
-        try:
-            before = [c.Name for c in lst.GetChildren()]
-        except Exception:
-            before = None
-        with _resolve_lock(lock):
+        before = self._session_snapshot(lst)
+        if not self._send_key_to_session_list(
+            lst, "{PageDown}", lock=lock, prefer_child=False,
+            focus_wait=0.2, after_wait=0.7
+        ):
+            return False
+        if before is None:
+            return True
+        after = self._session_snapshot(lst)
+        if after is not None and after != before:
+            return True
+
+        # 1) 等一下再查，防止 Qt 虚拟列表渲染略慢于 0.7s
+        time.sleep(0.3)
+        after = self._session_snapshot(lst)
+        if after is not None and after != before:
+            return True
+
+        # 2) 用子项 SetFocus 抢回键盘焦点后再按一次 PageDown
+        if self._send_key_to_session_list(
+            lst, "{PageDown}", lock=lock, prefer_child=True,
+            focus_wait=0.15, after_wait=0.7
+        ):
+            after = self._session_snapshot(lst)
+            if after is not None and after != before:
+                return True
+
+        # 3) 定位到列表中心后滚轮兜底
+        if self._wheel_scroll_session_list(lst, lock=lock):
+            time.sleep(0.6)
+            after = self._session_snapshot(lst)
+            if after is not None and after != before:
+                return True
+
+        return False
+
+    @staticmethod
+    def _match_session_item(it, target: str, want: str, uname: str) -> bool:
+        """判断单个会话列表项是否匹配目标（提供 uname 时严格校验 AutomationId）。"""
+        aid = it.AutomationId or ""
+        name = (it.Name or "").split("\n")[0].strip()
+        if uname:
+            return aid == ("session_item_%s" % uname)
+        if aid == ("session_item_%s" % target) or name == target:
+            return True
+        if want:
+            return normalize_name(name) == want
+        return False
+
+    def _click_item_control(self, it, lock: Any) -> bool:
+        """点击命中的会话项（主通道 Click，Invoke 仅作兜底）。"""
+        clicked = False
+        with lock:
             self._reassert_foreground()
             try:
-                lst.SetFocus()
+                it.Click()
+                clicked = True
             except Exception:
-                return False
-        time.sleep(0.2)
-        with _resolve_lock(lock):
-            self._reassert_foreground()
-            try:
-                auto.SendKeys("{PageDown}", waitTime=0.1)
-            except Exception:
-                return False
-        time.sleep(0.7)
-        try:
-            after = [c.Name for c in lst.GetChildren()]
-            if before is not None and after == before:
-                return False      # 没翻动，说明到底了
-        except Exception:
-            pass
-        return True
+                try:
+                    it.GetInvokePattern().Invoke()
+                    clicked = True
+                except Exception:
+                    clicked = False
+        time.sleep(1.2)
+        return clicked
 
     def _click_session_item(self, target: str, max_scroll: int = 1200,
                             username: Optional[str] = None) -> bool:
         """在会话列表里找目标并点开。
 
-        会话列表只渲染可见的 9 行（虚拟滚动），目标基本都在可见区之外，
+        会话列表只渲染可见行（虚拟滚动），目标可能在可见区之外，
         所以必须翻页找。翻页用键盘 PageDown（见 `_scroll_session_list`）。
         max_scroll 对齐 get_sessions(limit=10000)，翻到底会自动停下。
         提供 username 时优先匹配 AutomationId == session_item_<username>，
         避免重名联系人点错会话。
         """
         lst = self._session_list()
+        if lst is None and self.root is not None:
+            # 可能停在通讯录/收藏等页面，切回「微信」标签页再取一次
+            try:
+                tab = self.root.ButtonControl(searchDepth=30, Name="微信")
+                if tab is not None and tab.Exists(0.4):
+                    with self._lock():
+                        self._reassert_foreground()
+                        tab.Click()
+                    time.sleep(0.8)
+                    lst = self._session_list()
+            except Exception:
+                pass
         if lst is None:
             self.last_session_error = "会话列表不可用（控件树可能没实体化）"
             return False
@@ -1145,25 +1282,33 @@ class SendEngine:
         scrolled = 0
         lock = self._lock()
 
+        # 快路径：若目标已经在当前可见列表项中，直接点开，省去 Home 滚顶等待
+        try:
+            visible_items = lst.GetChildren() or []
+            for it in visible_items:
+                try:
+                    if self._match_session_item(it, target, want, uname):
+                        return self._click_item_control(it, lock)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
         # 先把列表回到顶部再往下找。
         # 打开会话会让它跳到列表最前，所以每次查找都必须从头开始，
         # 否则会从上次翻到的位置继续，把靠前的目标漏掉。
-        # SetFocus / SendKeys 是被监控的 OS 原子操作，各自短临界区；
-        # 之间的静置 sleep 在锁外，每次进锁前均重申前台焦点。
-        with lock:
-            self._reassert_foreground()
-            try:
-                lst.SetFocus()
-            except Exception:
-                pass
-        time.sleep(0.15)
-        with lock:
-            self._reassert_foreground()
-            try:
-                auto.SendKeys("{Home}", waitTime=0.1)
-            except Exception:
-                pass
-        time.sleep(0.5)
+        # 若 lst.SetFocus() 未能从输入框抢回焦点，再用子项聚焦兜底发一次 {Home}。
+        before_home = self._session_snapshot(lst)
+        self._send_key_to_session_list(
+            lst, "{Home}", lock=lock, prefer_child=False,
+            focus_wait=0.15, after_wait=0.5
+        )
+        after_home = self._session_snapshot(lst)
+        if before_home is not None and after_home == before_home:
+            self._send_key_to_session_list(
+                lst, "{Home}", lock=lock, prefer_child=True,
+                focus_wait=0.15, after_wait=0.4
+            )
 
         for _round in range(max_scroll + 1):
             if self.cancelled():
@@ -1177,35 +1322,8 @@ class SendEngine:
             scanned += len(items)
             for it in items:
                 try:
-                    aid = it.AutomationId or ""
-                    name = (it.Name or "").split("\n")[0].strip()
-                    if uname:
-                        # 提供了 username 时严格要求匹配 session_item_<uname>，
-                        # 绝不回退到显示名（防止无 AutomationId 的重名行拦截误点）
-                        hit = (aid == ("session_item_%s" % uname))
-                    else:
-                        hit = (aid == ("session_item_%s" % target) or name == target)
-                        if not hit and want and len(want) >= 4:
-                            hit = normalize_name(name) == want
-                    if not hit:
-                        continue
-                    # 注意：会话项的 InvokePattern **返回成功但不切换会话**
-                    # （微信 4.2.0.11 实测，与「发送」按钮的 InvokePattern
-                    # 同样无效），所以主通道用 Click，Invoke 只作兜底。
-                    clicked = False
-                    with lock:
-                        self._reassert_foreground()
-                        try:
-                            it.Click()
-                            clicked = True
-                        except Exception:
-                            try:
-                                it.GetInvokePattern().Invoke()
-                                clicked = True
-                            except Exception:
-                                clicked = False
-                    time.sleep(1.2)
-                    return clicked
+                    if self._match_session_item(it, target, want, uname):
+                        return self._click_item_control(it, lock)
                 except Exception:
                     continue
             if not self._scroll_session_list(lst, lock=lock):
