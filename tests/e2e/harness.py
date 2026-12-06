@@ -465,6 +465,11 @@ def open_console(
     wait_accounts: bool = True,
 ) -> CdpPage:
     page = browser.new_page()
+    # v2.2.3 起首次使用弹「用户须知/隐私协议」模态（10s 倒计时+下拉到底），
+    # 会挡住所有浏览器测试的后续交互。测试页一律预置「已同意」标记跳过；
+    # EULA 流程本身没有自动化覆盖，由真实用户首跑验证。
+    page.add_init_script(
+        "try{localStorage.setItem('wcs_eula_v1','1');}catch(e){}")
     if electron_inject:
         wcs_obj = {
             "mode": "electron",
