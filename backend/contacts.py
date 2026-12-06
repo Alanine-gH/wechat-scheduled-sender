@@ -168,8 +168,19 @@ def _import_wechatauto():
         from wechatauto import WeChatDB, list_accounts  # noqa: WPS433
         return WeChatDB, list_accounts
     except Exception as exc:  # pragma: no cover
+        msg = str(exc)
+        if "DLL load failed" in msg:
+            # win32ui.pyd 依赖 mfc140u.dll（pywin32 wheel 不随带，包内也无副本），
+            # 目标机没装 VC++ 2015-2022 运行库时就是这条错。给可操作的指引，
+            # 不要再指向不存在的 install.bat。
+            raise RuntimeError(
+                "微信绑定依赖加载失败（缺 mfc140u.dll）：请在目标电脑安装 VC++ "
+                "2015-2022 x64 运行库（https://aka.ms/vs/17/release/vc_redist.x64.exe）"
+                "后重启本程序。原始错误: %s" % exc
+            )
         raise RuntimeError(
-            "缺少依赖 wechatauto-replica，请先运行 install.bat 安装。原始错误: %s" % exc
+            "缺少依赖 wechatauto-replica，请安装到打包所用 Python（vendor\\python）。"
+            "原始错误: %s" % exc
         )
 
 
