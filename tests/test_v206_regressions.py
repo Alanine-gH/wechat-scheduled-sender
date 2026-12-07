@@ -1059,6 +1059,29 @@ class TestServerDualWeChatAndAutoRunRegressions(unittest.TestCase):
         self.assertEqual(c2, 200)
         self.assertTrue(r2.get("accepted"))
 
+    def test_wxdir_manual_overrides_cache_and_probes_nested_levels(self):
+        import wxdir as wxdir_mod
+        wxdir_mod.clear_cache()
+        base = os.path.join(self.root, "wx_custom")
+        db_sub = os.path.join(base, "Tencent", "xwechat_files", "wxid_test_1", "db_storage", "contact")
+        os.makedirs(db_sub, exist_ok=True)
+        expected = os.path.join(base, "Tencent", "xwechat_files")
+
+        # 先缓存一次 auto/none，验证传入 manual 时不会被旧缓存挡住
+        with mock.patch.object(wxdir_mod, "_scan_candidates", return_value=[]):
+            d0, s0 = wxdir_mod.resolve("", use_cache=True)
+            self.assertIn(s0, ("auto", "none"))
+
+        # 选到 db_storage 子目录或上两层父目录都能自动对齐到 xwechat_files
+        d1, s1 = wxdir_mod.resolve(db_sub, use_cache=True)
+        self.assertEqual(os.path.normcase(d1), os.path.normcase(expected))
+        self.assertEqual(s1, "setting")
+
+        d2, s2 = wxdir_mod.resolve(base, use_cache=True)
+        self.assertEqual(os.path.normcase(d2), os.path.normcase(expected))
+        self.assertEqual(s2, "setting")
+        wxdir_mod.clear_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

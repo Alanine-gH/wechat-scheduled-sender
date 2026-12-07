@@ -94,6 +94,33 @@ def _drives() -> List[str]:
     return out
 
 
+def _winreg_candidates() -> List[str]:
+    """从 Windows 注册表读取「文档」路径与微信自定义文件保存路径。"""
+    out: List[str] = []
+    try:
+        import winreg
+    except Exception:
+        return out
+
+    reg_queries = (
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", "Personal"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", "Personal"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Tencent\Weixin", "FileSavePath"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Tencent\WeChat", "FileSavePath"),
+    )
+    for hive, subkey, val_name in reg_queries:
+        try:
+            with winreg.OpenKey(hive, subkey) as k:
+                val, _ = winreg.QueryValueEx(k, val_name)
+                if isinstance(val, str) and val.strip():
+                    expanded = os.path.expandvars(val.strip())
+                    if expanded and not expanded.startswith("%"):
+                        out.append(expanded)
+        except Exception:
+            continue
+    return out
+
+
 def _scan_candidates() -> List[str]:
     """构造「可能存放微信数据」的候选目录（去重、保持优先级）。"""
     seen = set()
@@ -108,8 +135,16 @@ def _scan_candidates() -> List[str]:
             seen.add(key)
             cands.append(p)
 
+    # 0) 注册表中的「文档」和微信 FileSavePath
+    for rp in _winreg_candidates():
+        add(rp)
+        for name in _ROOT_NAMES:
+            add(os.path.join(rp, name))
+        for sub in _NESTED:
+            add(os.path.join(rp, sub))
+
     # 1) 用户目录与常见 AppData
-    for env in ("USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+    for env in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "OneDrive"):
         base = os.environ.get(env)
         if not base:
             continue
@@ -137,10 +172,11 @@ def _probe(path: Optional[str]) -> Optional[str]:
     """把用户给的路径规整成「账号目录的父目录」。
 
     用户可能填的是：
-      * ``E:\\微信文件``                     （已经是父目录）
-      * ``E:\\微信文件\\wxid_xxx_abcd``        （填到了具体账号目录）
-      * ``E:\\微信文件\\wxid_xxx\\db_storage`` （填到了 db_storage）
-    三种都要能用 —— 让用户自己判断该填到哪一级是不合理的。
+      * ``E:\\微信文件``                        （已经是父目录）
+      * ``E:\\微信文件\\wxid_xxx_abcd``           （填到了具体账号目录）
+      * ``E:\\微信文件\\wxid_xxx\\db_storage``    （填到了 db_storage 或其子目录）
+      * ``E:\\微信文件\\Tencent\\xwechat_files``  （父目录的再上一两层）
+    都要能自动对齐 —— 让用户自己判断该填到哪一级是不合理的。
     """
     if not path:
         return None
@@ -148,21 +184,35 @@ def _probe(path: Optional[str]) -> Optional[str]:
     if not os.path.isdir(p):
         return None
 
-    # 填到了 db_storage → 退回账号目录 → 再退一级
-    base = os.path.basename(p).lower()
-    if base == "db_storage":
-        p = os.path.dirname(p)
-    # 填到了账号目录（自身有 db_storage）
-    if os.path.isdir(os.path.join(p, "db_storage")):
-        p = os.path.dirname(p)
+    # 若用户选到了 db_storage 或其内部子目录，向上回退最多 3 级找账号目录
+    cur = p
+    for _ in range(4):
+        if os.path.basename(cur).lower() == "db_storage":
+            acc = os.path.dirname(cur)
+            parent = os.path.dirname(acc)
+            if has_account_dirs(parent):
+                return parent
+        if os.path.isdir(os.path.join(cur, "db_storage")):
+            parent = os.path.dirname(cur)
+            if has_account_dirs(parent):
+                return parent
+        nxt = os.path.dirname(cur)
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
 
     if has_account_dirs(p):
         return p
-    # 再往下探一层（用户可能填了 xwechat_files 的上一层）
-    for name in _ROOT_NAMES + ("Tencent",):
+
+    # 再往下探 1~2 层（用户可能选了 xwechat_files 的上一层或上两层）
+    for name in _ROOT_NAMES + ("Tencent", "WeChat", "Weixin"):
         sub = os.path.join(p, name)
         if has_account_dirs(sub):
             return sub
+        for sub_name in _ROOT_NAMES:
+            sub2 = os.path.join(sub, sub_name)
+            if has_account_dirs(sub2):
+                return sub2
     return None
 
 
@@ -171,17 +221,18 @@ def resolve(manual: str = "", use_cache: bool = True) -> Tuple[Optional[str], st
     global _cache
     now = time.time()
 
+    # 1) 手动指定永远优先（不被之前的 auto/none 缓存挡住）
+    if (manual or "").strip():
+        hit = _probe(manual)
+        if hit:
+            with _cache_lock:
+                _cache.update({"at": now, "dir": hit, "source": "setting"})
+            return hit, "setting"
+
     if use_cache:
         with _cache_lock:
             if now - _cache["at"] < _CACHE_TTL and _cache["source"] != "setting":
                 return _cache["dir"], _cache["source"]
-
-    # 1) 手动指定
-    hit = _probe(manual)
-    if hit:
-        with _cache_lock:
-            _cache.update({"at": now, "dir": hit, "source": "setting"})
-        return hit, "setting"
 
     # 2) 第三方库的自动探测
     try:

@@ -69,6 +69,7 @@
   <!-- 紧跟在「微信连接」这一组下面，不再单独加标题（会和分组标题重复） -->
   <div class="card rise" style="animation-delay:.08s;margin-top:12px">
     <div class="row" style="margin-bottom:10px">
+      <button class="btn primary" id="wxdirPick" type="button">选择微信目录…</button>
       <button class="btn" id="wxdirCheck" type="button">检测微信数据目录</button>
       <span class="pill" id="wxdirMsg">–</span>
     </div>
@@ -384,7 +385,30 @@ $('saveSettings').addEventListener('click', saveAll);
 $('resetSettings').addEventListener('click', resetAll);
 $('closeBtn').addEventListener('click', closePage);
 
+async function pickWechatDir(){
+  if(!(typeof WCS !== 'undefined' && WCS && typeof WCS.pickDirectory === 'function')){
+    toast('浏览器模式不支持系统文件夹弹窗，请直接把路径粘贴到「微信文件目录」输入框');
+    return;
+  }
+  try{
+    const r = await WCS.pickDirectory();
+    if(!r || r.canceled || !r.path) return;
+    const inp = $('set_wechat_db_dir');
+    if(inp) inp.value = r.path;
+    await saveSettingsPatch({wechat_db_dir: r.path});
+    await loadWxdir();
+    toast('已选择并检测微信目录');
+  }catch(e){
+    toast('选择目录失败：' + e.message);
+  }
+}
+
 $('wxdirCheck').addEventListener('click', loadWxdir);
+if($('wxdirPick')) $('wxdirPick').addEventListener('click', pickWechatDir);
+document.addEventListener('click', e => {
+  const btn = e.target && e.target.closest ? e.target.closest('[data-pick-dir]') : null;
+  if(btn) pickWechatDir();
+});
 
 $('reloadAuto').addEventListener('click', loadAuto);
 $('saveAutoTargets').addEventListener('click', saveAutoTargets);

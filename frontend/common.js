@@ -81,6 +81,13 @@ function settingsField(s){
   }else if(s.type === 'list'){
     ctl = `<textarea id="${id}" data-key="${s.key}" data-type="list" rows="3"
       style="width:100%">${escapeHtml((s.value || []).join('\n'))}</textarea>`;
+  }else if(s.key === 'wechat_db_dir'){
+    ctl = `<div class="row" style="gap:8px;align-items:center">
+      <input type="text" id="${id}" data-key="${s.key}" data-type="text"
+        value="${escapeHtml(s.value)}" placeholder="留空自动查找，或点右侧选择目录"
+        style="flex:1;min-width:190px">
+      <button class="btn" type="button" data-pick-dir="${id}">选择文件夹…</button>
+    </div>`;
   }else{
     ctl = `<input type="text" id="${id}" data-key="${s.key}" data-type="text"
       value="${escapeHtml(s.value)}" style="width:190px">`;
