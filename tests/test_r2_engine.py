@@ -1473,11 +1473,22 @@ class TestSilentSendAndTrayRestore(unittest.TestCase):
         self.assertEqual(c4["tier"], sh.TIER_4_VISIBLE)
         sh.exit_silent_session(c4)
 
-        # Tier 1 -> Tier 2 -> Tier 3 逐级降级验证
+        # Tier 1A (DWMWA_CLOAK) -> Tier 1B (WS_EX_LAYERED) -> Tier 2 -> Tier 3 逐级降级验证
         with mock.patch.object(sender_mod, "capture_window_state", return_value={"prev_fg": 999, "was_iconic": False, "was_visible": False}), \
                 mock.patch.object(sender_mod, "restore_window_state") as mock_restore:
-            # 1) Tier 1 成功
-            with mock.patch.object(sh, "_try_enable_tier1", return_value=True), \
+            # 0) Tier 1A (DWMWA_CLOAK) 成功
+            with mock.patch.object(sh, "_try_enable_tier1a_dwm", return_value=True), \
+                    mock.patch.object(sh, "_disable_tier1a_dwm") as mock_dis1a:
+                c1a = sh.enter_silent_session(201, silent_send=True, use_hook=True)
+                self.assertEqual(c1a["tier"], sh.TIER_1A_DWM)
+                sh.exit_silent_session(c1a)
+                mock_dis1a.assert_called_once_with(201)
+                mock_restore.assert_called_once()
+
+            # 1) Tier 1A 失败 -> 自动进入 Tier 1B (WS_EX_LAYERED)
+            mock_restore.reset_mock()
+            with mock.patch.object(sh, "_try_enable_tier1a_dwm", return_value=False), \
+                    mock.patch.object(sh, "_try_enable_tier1", return_value=True), \
                     mock.patch.object(sh, "_disable_tier1") as mock_dis1:
                 c1 = sh.enter_silent_session(201, silent_send=True, use_hook=True)
                 self.assertEqual(c1["tier"], sh.TIER_1_CLOAK)
@@ -1485,9 +1496,10 @@ class TestSilentSendAndTrayRestore(unittest.TestCase):
                 mock_dis1.assert_called_once_with(201)
                 mock_restore.assert_called_once()
 
-            # 2) Tier 1 失败 -> 自动降级 Tier 2 (WS_EX_LAYERED)
+            # 2) Tier 1A + 1B 失败 -> 自动降级 Tier 2 (WS_EX_LAYERED)
             mock_restore.reset_mock()
-            with mock.patch.object(sh, "_try_enable_tier1", return_value=False), \
+            with mock.patch.object(sh, "_try_enable_tier1a_dwm", return_value=False), \
+                    mock.patch.object(sh, "_try_enable_tier1", return_value=False), \
                     mock.patch.object(sh, "_try_enable_tier2_layered", return_value=0x100), \
                     mock.patch.object(sh, "_disable_tier2_layered") as mock_dis2:
                 c2 = sh.enter_silent_session(201, silent_send=True, use_hook=True)
@@ -1496,9 +1508,10 @@ class TestSilentSendAndTrayRestore(unittest.TestCase):
                 mock_dis2.assert_called_once_with(201, 0x100)
                 mock_restore.assert_called_once()
 
-            # 3) Tier 1 + Tier 2 均失败 -> 自动降级 Tier 3 (快闪归位)
+            # 3) Tier 1A + 1B + Tier 2 均失败 -> 自动降级 Tier 3 (快闪归位)
             mock_restore.reset_mock()
-            with mock.patch.object(sh, "_try_enable_tier1", return_value=False), \
+            with mock.patch.object(sh, "_try_enable_tier1a_dwm", return_value=False), \
+                    mock.patch.object(sh, "_try_enable_tier1", return_value=False), \
                     mock.patch.object(sh, "_try_enable_tier2_layered", return_value=None):
                 c3 = sh.enter_silent_session(201, silent_send=True, use_hook=True)
                 self.assertEqual(c3["tier"], sh.TIER_3_RESTORE)
@@ -1518,6 +1531,7 @@ class TestSilentSendAndTrayRestore(unittest.TestCase):
         eng.silent_send = True
         eng.silent_hook = True
         eng._send_count = 0
+        eng._no_foreground_mode = False
         eng._client_type = "4x"
         eng._last_opened_username = None
         eng.last_open_error = None
@@ -1546,6 +1560,25 @@ class TestSilentSendAndTrayRestore(unittest.TestCase):
         self.assertEqual(res_deg["silent_tier"], sh.TIER_3_RESTORE)
         self.assertEqual(len(open_calls), 2)
         mock_deg.assert_called_once()
+
+        # 5) Tier 1A 下 open_chat 失败 -> 先自动降级 Tier 1B 并成功
+        open_calls.clear()
+        with mock.patch.object(sh, "enter_silent_session", return_value={"tier": sh.TIER_1A_DWM, "hwnd": 201, "orig_ex": None, "win_state": {"prev_fg": 999, "was_iconic": False, "was_visible": False}}), \
+                mock.patch.object(sh, "degrade_to_tier1b", side_effect=lambda c, lock=None: (c.update({"tier": sh.TIER_1_CLOAK}), True)[1]) as mock_deg1b, \
+                mock.patch.object(sh, "exit_silent_session"), \
+                mock.patch.object(eng, "ensure_alive"), \
+                mock.patch.object(eng, "open_chat", side_effect=fake_open), \
+                mock.patch.object(eng, "clear_input"), \
+                mock.patch.object(eng, "input_is_empty", return_value=True), \
+                mock.patch.object(eng, "send_text", return_value=True), \
+                mock.patch.object(eng, "_send_button", return_value=None), \
+                mock.patch.object(eng, "verify_in_db", return_value=True):
+            res_deg1b = eng.send_to("测试", "你好", username="grp@chatroom")
+        self.assertTrue(res_deg1b["ok"])
+        self.assertEqual(res_deg1b["silent_tier"], sh.TIER_1_CLOAK)
+        self.assertFalse(eng._no_foreground_mode)
+        self.assertEqual(len(open_calls), 2)
+        mock_deg1b.assert_called_once()
 
 
 if __name__ == "__main__":

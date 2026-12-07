@@ -1,7 +1,8 @@
-// Lightweight Win32 DWM-Cloak & Focus-Spoof Helper DLL for WeChat 4.x
-// - Zero STL, zero CRT heap bloat, zero background threads (<100KB RAM)
+// Lightweight Win32 DWM-Cloak, IAT Focus-Spoof & In-Process Input Helper DLL for WeChat 4.x
+// - Zero STL, zero CRT heap bloat, zero background threads (<120KB DLL)
 // - No protocol/packet hooks, no Weixin.dll version-dependent byte offsets
-// - Strictly scoped to DWMWA_CLOAK + optional Win32 IAT focus spoofing
+// - Supports Route 2A (DWMWA_CLOAK + IAT focus/ctrl spoof + PostMessage/SendMessage)
+//   and Route 2B/1B (WS_EX_LAYERED alpha=1)
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -17,33 +18,43 @@
 #define WCS_PROP_ACK  L"WCS_CLOAK_ACK"
 
 enum WcsCmd {
-    CMD_CLOAK_OFF   = 0,
-    CMD_CLOAK_ON    = 1,
-    CMD_PING        = 2,
-    CMD_FOCUS_SPOOF = 3,
-    CMD_IAT_INSTALL = 4,
-    CMD_IAT_REMOVE  = 5,
+    CMD_CLOAK_OFF     = 0,
+    CMD_CLOAK_ON      = 1,
+    CMD_PING          = 2,
+    CMD_FOCUS_SPOOF   = 3,
+    CMD_IAT_INSTALL   = 4,
+    CMD_IAT_REMOVE    = 5,
+    CMD_CLOAK_DWM_ON  = 10,
+    CMD_CLOAK_DWM_OFF = 11,
+    CMD_CLICK_AT      = 12,
+    CMD_SEND_KEY      = 13,
+    CMD_SEND_UNICHAR  = 14,
 };
 
-static UINT      g_ctl_msg    = 0;
-static HWND      g_cloak_hwnd = NULL;
-static LONG_PTR  g_orig_ex    = 0;
-static BOOL      g_has_orig_ex = FALSE;
-static HWND      g_spoof_hwnd = NULL;
-static DWORD     g_ui_tid     = 0;
-static BOOL      g_iat_active = FALSE;
+static UINT      g_ctl_msg     = 0;
+static HWND      g_layered_hwnd = NULL;
+static HWND      g_dwm_hwnd     = NULL;
+static LONG_PTR  g_orig_ex      = 0;
+static BOOL      g_has_orig_ex  = FALSE;
+static HWND      g_spoof_hwnd   = NULL;
+static BOOL      g_spoof_ctrl   = FALSE;
+static DWORD     g_ui_tid       = 0;
+static BOOL      g_iat_active   = FALSE;
 
-typedef HWND (WINAPI *PFN_GetWnd)(void);
+typedef HWND  (WINAPI *PFN_GetWnd)(void);
+typedef SHORT (WINAPI *PFN_GetKey)(int);
+
 static PFN_GetWnd g_orig_GetForegroundWindow = NULL;
 static PFN_GetWnd g_orig_GetActiveWindow     = NULL;
 static PFN_GetWnd g_orig_GetFocus            = NULL;
+static PFN_GetKey g_orig_GetKeyState         = NULL;
+static PFN_GetKey g_orig_GetAsyncKeyState    = NULL;
 
-// Track patched IAT slots so we can cleanly restore them on detach/remove
 struct IatSlot {
     void** slot;
     void*  orig;
 };
-static IatSlot g_slots[16];
+static IatSlot g_slots[32];
 static int     g_slot_count = 0;
 
 static HWND WINAPI Hook_GetForegroundWindow(void) {
@@ -65,6 +76,22 @@ static HWND WINAPI Hook_GetFocus(void) {
         return g_spoof_hwnd;
     }
     return g_orig_GetFocus ? g_orig_GetFocus() : NULL;
+}
+
+static SHORT WINAPI Hook_GetKeyState(int nVirtKey) {
+    if (g_spoof_ctrl && GetCurrentThreadId() == g_ui_tid &&
+        (nVirtKey == VK_CONTROL || nVirtKey == VK_LCONTROL)) {
+        return (SHORT)0x8000;
+    }
+    return g_orig_GetKeyState ? g_orig_GetKeyState(nVirtKey) : 0;
+}
+
+static SHORT WINAPI Hook_GetAsyncKeyState(int vKey) {
+    if (g_spoof_ctrl && GetCurrentThreadId() == g_ui_tid &&
+        (vKey == VK_CONTROL || vKey == VK_LCONTROL)) {
+        return (SHORT)0x8000;
+    }
+    return g_orig_GetAsyncKeyState ? g_orig_GetAsyncKeyState(vKey) : 0;
 }
 
 static int ASCII_CaseInsensitiveEq(const char* a, const char* b) {
@@ -110,6 +137,8 @@ static void PatchModuleIat(HMODULE mod) {
             if (ASCII_StrEq(fn, "GetForegroundWindow"))      hookFn = (void*)Hook_GetForegroundWindow;
             else if (ASCII_StrEq(fn, "GetActiveWindow"))     hookFn = (void*)Hook_GetActiveWindow;
             else if (ASCII_StrEq(fn, "GetFocus"))            hookFn = (void*)Hook_GetFocus;
+            else if (ASCII_StrEq(fn, "GetKeyState"))         hookFn = (void*)Hook_GetKeyState;
+            else if (ASCII_StrEq(fn, "GetAsyncKeyState"))    hookFn = (void*)Hook_GetAsyncKeyState;
             if (!hookFn) continue;
 
             void** slot = (void**)&iatThunk->u1.Function;
@@ -135,6 +164,8 @@ static void InstallIatHooks(void) {
         g_orig_GetForegroundWindow = (PFN_GetWnd)GetProcAddress(u32, "GetForegroundWindow");
         g_orig_GetActiveWindow     = (PFN_GetWnd)GetProcAddress(u32, "GetActiveWindow");
         g_orig_GetFocus            = (PFN_GetWnd)GetProcAddress(u32, "GetFocus");
+        g_orig_GetKeyState         = (PFN_GetKey)GetProcAddress(u32, "GetKeyState");
+        g_orig_GetAsyncKeyState    = (PFN_GetKey)GetProcAddress(u32, "GetAsyncKeyState");
     }
     PatchModuleIat(GetModuleHandleW(NULL));
     HMODULE wxDll = GetModuleHandleW(L"Weixin.dll");
@@ -146,6 +177,7 @@ static void InstallIatHooks(void) {
 
 static void RemoveIatHooks(void) {
     g_spoof_hwnd = NULL;
+    g_spoof_ctrl = FALSE;
     for (int i = 0; i < g_slot_count; ++i) {
         void** slot = g_slots[i].slot;
         void*  orig = g_slots[i].orig;
@@ -160,13 +192,7 @@ static void RemoveIatHooks(void) {
     g_iat_active = FALSE;
 }
 
-static void EnsureMsgRegistered(void) {
-    if (!g_ctl_msg) {
-        g_ctl_msg = RegisterWindowMessageW(L"WCS_CLOAK_CTL");
-    }
-}
-
-static void ApplyInProcessInvisible(HWND hwnd) {
+static void ApplyInProcessLayered(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     if (!g_has_orig_ex) {
         g_orig_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -174,10 +200,10 @@ static void ApplyInProcessInvisible(HWND hwnd) {
     }
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, g_orig_ex | WS_EX_LAYERED);
     SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
-    g_cloak_hwnd = hwnd;
+    g_layered_hwnd = hwnd;
 }
 
-static void RestoreInProcessVisible(HWND hwnd) {
+static void RestoreInProcessLayered(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     if (g_has_orig_ex) {
         if (!(g_orig_ex & WS_EX_LAYERED)) {
@@ -186,7 +212,48 @@ static void RestoreInProcessVisible(HWND hwnd) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, g_orig_ex);
         g_has_orig_ex = FALSE;
     }
-    if (g_cloak_hwnd == hwnd) g_cloak_hwnd = NULL;
+    if (g_layered_hwnd == hwnd) g_layered_hwnd = NULL;
+}
+
+static void ApplyDwmCloakOn(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    BOOL cloak = TRUE;
+    HRESULT hr = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    if (SUCCEEDED(hr)) {
+        g_dwm_hwnd = hwnd;
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        InstallIatHooks();
+        g_spoof_hwnd = hwnd;
+        SendMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+        SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+        SetPropW(hwnd, WCS_PROP_ACK, (HANDLE)WCS_ACK_MAGIC);
+    } else {
+        SetPropW(hwnd, WCS_PROP_ACK, (HANDLE)0);
+    }
+}
+
+static void RestoreDwmCloakOff(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    g_spoof_hwnd = NULL;
+    g_spoof_ctrl = FALSE;
+    BOOL cloak = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    if (g_dwm_hwnd == hwnd) g_dwm_hwnd = NULL;
+}
+
+static LPARAM MakeKeyLParam(UINT vk, BOOL isUp) {
+    UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    LPARAM lp = 1 | ((LPARAM)(scan & 0xFF) << 16);
+    if (isUp) lp |= (LPARAM)0xC0000000;
+    return lp;
+}
+
+static void EnsureMsgRegistered(void) {
+    if (!g_ctl_msg) {
+        g_ctl_msg = RegisterWindowMessageW(L"WCS_CLOAK_CTL");
+    }
 }
 
 extern "C" __declspec(dllexport) LRESULT CALLBACK WcsCallWndProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -201,7 +268,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK WcsCallWndProc(int nCode, WPAR
                     break;
                 }
                 case CMD_CLOAK_ON: {
-                    ApplyInProcessInvisible(cwp->hwnd);
+                    ApplyInProcessLayered(cwp->hwnd);
                     LONG_PTR cur = GetWindowLongPtrW(cwp->hwnd, GWL_EXSTYLE);
                     if (cur & WS_EX_LAYERED) {
                         if (cwp->lParam) {
@@ -210,14 +277,62 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK WcsCallWndProc(int nCode, WPAR
                         }
                         SetPropW(cwp->hwnd, WCS_PROP_ACK, (HANDLE)WCS_ACK_MAGIC);
                     } else {
-                        SetPropW(cwp->hwnd, WCS_PROP_ACK, (HANDLE)(ULONG_PTR)0);
+                        SetPropW(cwp->hwnd, WCS_PROP_ACK, (HANDLE)0);
                     }
                     break;
                 }
                 case CMD_CLOAK_OFF: {
-                    RestoreInProcessVisible(cwp->hwnd);
+                    RestoreInProcessLayered(cwp->hwnd);
                     g_spoof_hwnd = NULL;
+                    g_spoof_ctrl = FALSE;
                     RemovePropW(cwp->hwnd, WCS_PROP_ACK);
+                    break;
+                }
+                case CMD_CLOAK_DWM_ON: {
+                    ApplyDwmCloakOn(cwp->hwnd);
+                    break;
+                }
+                case CMD_CLOAK_DWM_OFF: {
+                    RestoreDwmCloakOff(cwp->hwnd);
+                    RemovePropW(cwp->hwnd, WCS_PROP_ACK);
+                    break;
+                }
+                case CMD_CLICK_AT: {
+                    InstallIatHooks();
+                    g_spoof_hwnd = cwp->hwnd;
+                    SendMessageW(cwp->hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+                    SendMessageW(cwp->hwnd, WM_MOUSEMOVE, 0, cwp->lParam);
+                    SendMessageW(cwp->hwnd, WM_LBUTTONDOWN, MK_LBUTTON, cwp->lParam);
+                    SendMessageW(cwp->hwnd, WM_LBUTTONUP, 0, cwp->lParam);
+                    SetPropW(cwp->hwnd, WCS_PROP_ACK, (HANDLE)WCS_ACK_MAGIC);
+                    break;
+                }
+                case CMD_SEND_KEY: {
+                    UINT vk = (UINT)(cwp->lParam & 0xFFFF);
+                    BOOL useCtrl = ((cwp->lParam & 0x10000) != 0);
+                    InstallIatHooks();
+                    g_spoof_hwnd = cwp->hwnd;
+                    SendMessageW(cwp->hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+                    if (useCtrl) {
+                        g_spoof_ctrl = TRUE;
+                        PostMessageW(cwp->hwnd, WM_KEYDOWN, VK_CONTROL, MakeKeyLParam(VK_CONTROL, FALSE));
+                    }
+                    PostMessageW(cwp->hwnd, WM_KEYDOWN, vk, MakeKeyLParam(vk, FALSE));
+                    PostMessageW(cwp->hwnd, WM_KEYUP,   vk, MakeKeyLParam(vk, TRUE));
+                    if (useCtrl) {
+                        PostMessageW(cwp->hwnd, WM_KEYUP, VK_CONTROL, MakeKeyLParam(VK_CONTROL, TRUE));
+                        g_spoof_ctrl = FALSE;
+                    }
+                    SetPropW(cwp->hwnd, WCS_PROP_ACK, (HANDLE)WCS_ACK_MAGIC);
+                    break;
+                }
+                case CMD_SEND_UNICHAR: {
+                    WCHAR ch = (WCHAR)(cwp->lParam & 0xFFFF);
+                    InstallIatHooks();
+                    g_spoof_hwnd = cwp->hwnd;
+                    SendMessageW(cwp->hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+                    PostMessageW(cwp->hwnd, WM_CHAR, (WPARAM)ch, 1);
+                    SetPropW(cwp->hwnd, WCS_PROP_ACK, (HANDLE)WCS_ACK_MAGIC);
                     break;
                 }
                 case CMD_FOCUS_SPOOF: {
@@ -226,6 +341,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK WcsCallWndProc(int nCode, WPAR
                         g_spoof_hwnd = cwp->hwnd;
                     } else {
                         g_spoof_hwnd = NULL;
+                        g_spoof_ctrl = FALSE;
                     }
                     SetPropW(cwp->hwnd, WCS_PROP_ACK, (HANDLE)(ULONG_PTR)(g_iat_active ? WCS_ACK_MAGIC : 0));
                     break;
@@ -254,9 +370,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
         DisableThreadLibraryCalls(hModule);
         EnsureMsgRegistered();
     } else if (reason == DLL_PROCESS_DETACH) {
-        if (g_cloak_hwnd && IsWindow(g_cloak_hwnd)) {
-            RestoreInProcessVisible(g_cloak_hwnd);
-            RemovePropW(g_cloak_hwnd, WCS_PROP_ACK);
+        if (g_dwm_hwnd && IsWindow(g_dwm_hwnd)) {
+            RestoreDwmCloakOff(g_dwm_hwnd);
+        }
+        if (g_layered_hwnd && IsWindow(g_layered_hwnd)) {
+            RestoreInProcessLayered(g_layered_hwnd);
+            RemovePropW(g_layered_hwnd, WCS_PROP_ACK);
         }
         RemoveIatHooks();
     }

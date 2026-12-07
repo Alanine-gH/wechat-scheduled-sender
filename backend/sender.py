@@ -686,14 +686,15 @@ def _3x_tree_ready(root) -> bool:
     return False
 
 
-def wake_accessibility(hwnd: int, retries: int = 3, lock: Any = None) -> bool:
+def wake_accessibility(hwnd: int, retries: int = 3, lock: Any = None, skip_visible: bool = False) -> bool:
     """热激活 accessibility gate 并校验控件树是否实体化（3.x 原生直通，4.x 唤醒 Qt gate）。"""
     ctype = _window_client_type(hwnd)
     for i in range(retries):
         # ensure_window_visible 自己管理短临界区，restore 静置 0.8s 在锁外完成；
         # 此处绝不可把 ensure_window_visible 包在 _resolve_lock(lock) 里，否则
         # 0.8s 睡眠会持锁阻塞另一实例。
-        ensure_window_visible(hwnd, lock=lock, fast_if_visible=True)
+        if not skip_visible:
+            ensure_window_visible(hwnd, lock=lock, fast_if_visible=True)
         if ctype != "3x":
             with _resolve_lock(lock):
                 try:
@@ -954,9 +955,10 @@ class SendEngine:
     def _reassert_foreground(self) -> bool:
         """在已持交互锁的临界区内快速确认窗口可见并切回 OS 前台，绝不在锁内 sleep。
 
-        防止解锁睡眠期间另一线程抢走前台焦点，导致随后紧接的 SendKeys /
-        Control.Click 落到错误的微信窗口。
+        Route 2A（DWMWA_CLOAK + 进程内消息）模式下严禁抢全局前台，直接返回 True。
         """
+        if getattr(self, "_no_foreground_mode", False):
+            return True
         hwnd = getattr(self, "hwnd", None)
         if win32gui is None or not hwnd:
             return False
@@ -1075,6 +1077,7 @@ class SendEngine:
         self.silent_send = bool(silent_send)
         self.silent_hook = bool(silent_hook)
         self._send_count = 0
+        self._no_foreground_mode = False
 
         resolved_hwnd = hwnd
         if not resolved_hwnd and self.account:
@@ -1118,10 +1121,39 @@ class SendEngine:
             use_hook=self.silent_hook,
             lock=self._lock(),
         )
+        self._no_foreground_mode = (init_ctx.get("tier") == _sh.TIER_1A_DWM)
         try:
             self._ensure_uia()
         finally:
+            self._no_foreground_mode = False
             _sh.exit_silent_session(init_ctx, lock=self._lock())
+
+    def _ensure_visible(self) -> None:
+        if getattr(self, "_no_foreground_mode", False):
+            return
+        ensure_window_visible(self.hwnd, lock=self._lock(), fast_if_visible=True)
+
+    def _click(self, ctrl: Any) -> bool:
+        if getattr(self, "_no_foreground_mode", False):
+            import silent_hook as _sh
+            return _sh.inproc_click_control(self.hwnd, ctrl)
+        return _click_control(ctrl, hwnd=self.hwnd)
+
+    def _send_vk(self, vk: int, ctrl: bool = False, fallback_keys: str = "", target_ctrl: Any = None, wait_s: float = 0.08) -> None:
+        if getattr(self, "_no_foreground_mode", False):
+            import silent_hook as _sh
+            _sh.inproc_send_key(self.hwnd, vk, ctrl=ctrl)
+            return
+        tgt = target_ctrl if target_ctrl is not None else auto
+        tgt.SendKeys(fallback_keys, waitTime=wait_s)
+
+    def _send_chars(self, text: str, target_ctrl: Any = None, wait_s: float = 0.03) -> None:
+        if getattr(self, "_no_foreground_mode", False):
+            import silent_hook as _sh
+            _sh.inproc_send_text(self.hwnd, text)
+            return
+        tgt = target_ctrl if target_ctrl is not None else auto
+        tgt.SendKeys(text, waitTime=wait_s)
 
     def cancelled(self) -> bool:
         try:
@@ -1139,9 +1171,9 @@ class SendEngine:
         """
         lock = self._lock()
         # 可见性切换内部的原子段自带短锁（只有从最小化/隐藏恢复时才在锁外等 0.8s）
-        ensure_window_visible(self.hwnd, lock=lock, fast_if_visible=True)
+        self._ensure_visible()
         for attempt in range(1, 5):
-            if wake_accessibility(self.hwnd, retries=1, lock=lock):
+            if wake_accessibility(self.hwnd, retries=1, lock=lock, skip_visible=bool(getattr(self, "_no_foreground_mode", False))):
                 with lock:
                     self.root = auto.ControlFromHandle(self.hwnd)
                 if self.root is not None:
@@ -1314,7 +1346,7 @@ class SendEngine:
                     if getattr(ch, "ControlTypeName", "") == "ButtonControl" and not self._has_excluded_ancestor(ch):
                         with self._lock():
                             self._reassert_foreground()
-                            _click_control(ch, hwnd=self.hwnd)
+                            self._click(ch)
                         return True
             except Exception:
                 pass
@@ -1323,7 +1355,7 @@ class SendEngine:
             if btn is not None and btn.Exists(0.25) and not self._has_excluded_ancestor(btn):
                 with self._lock():
                     self._reassert_foreground()
-                    _click_control(btn, hwnd=self.hwnd)
+                    self._click(btn)
                 return True
         except Exception:
             pass
@@ -1338,7 +1370,7 @@ class SendEngine:
                 if tab is not None and tab.Exists(0.3):
                     with self._lock():
                         self._reassert_foreground()
-                        _click_control(tab, hwnd=self.hwnd)
+                        self._click(tab)
                     return True
             except Exception:
                 continue
@@ -1400,7 +1432,7 @@ class SendEngine:
         def _send_ctrl_f():
             with self._lock():
                 self._reassert_foreground()
-                auto.SendKeys("{Ctrl}f", waitTime=0.15)
+                self._send_vk(0x46, ctrl=True, fallback_keys="{Ctrl}f", wait_s=0.15)
 
         def _tab_then_ctrl_f():
             self._activate_chat_tab()
@@ -1458,7 +1490,7 @@ class SendEngine:
             try:
                 with self._lock():
                     self._reassert_foreground()
-                    _click_control(c, hwnd=self.hwnd)
+                    self._click(c)
             except Exception:
                 pass
 
@@ -1617,7 +1649,7 @@ class SendEngine:
             try:
                 with self._lock():
                     self._reassert_foreground()
-                    auto.SendKeys("{Esc}", waitTime=0.15)
+                    self._send_vk(0x1B, ctrl=False, fallback_keys="{Esc}", wait_s=0.15)
             except Exception:
                 pass
             time.sleep(0.25)
@@ -1835,14 +1867,18 @@ class SendEngine:
         with lock:
             self._reassert_foreground()
             if box is not None:
-                _click_control(box, hwnd=self.hwnd)
+                self._click(box)
             else:
                 try:
-                    auto.SendKeys("{Ctrl}f", waitTime=0.1)
+                    self._send_vk(0x46, ctrl=True, fallback_keys="{Ctrl}f", wait_s=0.1)
                 except Exception:
                     pass
             try:
-                auto.SendKeys("{Ctrl}a{BackSpace}", waitTime=0.03)
+                if getattr(self, "_no_foreground_mode", False):
+                    self._send_vk(0x41, ctrl=True)
+                    self._send_vk(0x08, ctrl=False)
+                else:
+                    auto.SendKeys("{Ctrl}a{BackSpace}", waitTime=0.03)
             except Exception:
                 pass
 
@@ -1858,7 +1894,15 @@ class SendEngine:
                 except Exception:
                     vp_ok = False
 
-            if not vp_ok:
+            if not vp_ok and getattr(self, "_no_foreground_mode", False):
+                try:
+                    import silent_hook as _sh
+                    if _sh.inproc_send_text(self.hwnd, query):
+                        entered = True
+                except Exception:
+                    entered = False
+
+            if not vp_ok and not entered:
                 try:
                     import clipboard as CB
                 except Exception:
@@ -1880,13 +1924,13 @@ class SendEngine:
                 if clip_ok:
                     used_clipboard = True
                     try:
-                        auto.SendKeys("{Ctrl}v", waitTime=0.05)
+                        self._send_vk(0x56, ctrl=True, fallback_keys="{Ctrl}v", wait_s=0.05)
                         entered = True
                     except Exception:
                         entered = False
                 else:
                     try:
-                        auto.SendKeys(query, waitTime=0.05)
+                        self._send_chars(query, wait_s=0.05)
                         entered = True
                     except Exception:
                         entered = False
@@ -1918,13 +1962,17 @@ class SendEngine:
             with self._lock():
                 self._reassert_foreground()
                 if box is not None:
-                    _click_control(box, hwnd=self.hwnd)
+                    self._click(box)
                 try:
-                    auto.SendKeys("{Ctrl}a{BackSpace}", waitTime=0.03)
+                    if getattr(self, "_no_foreground_mode", False):
+                        self._send_vk(0x41, ctrl=True)
+                        self._send_vk(0x08, ctrl=False)
+                    else:
+                        auto.SendKeys("{Ctrl}a{BackSpace}", waitTime=0.03)
                 except Exception:
                     pass
                 try:
-                    auto.SendKeys("{Esc}", waitTime=0.12)
+                    self._send_vk(0x1B, ctrl=False, fallback_keys="{Esc}", wait_s=0.12)
                 except Exception:
                     pass
             time.sleep(0.15)
@@ -1932,7 +1980,7 @@ class SendEngine:
                 with self._lock():
                     self._reassert_foreground()
                     try:
-                        auto.SendKeys("{Esc}", waitTime=0.12)
+                        self._send_vk(0x1B, ctrl=False, fallback_keys="{Esc}", wait_s=0.12)
                     except Exception:
                         pass
         except Exception:
@@ -1952,7 +2000,7 @@ class SendEngine:
         clicked = False
         with lock:
             self._reassert_foreground()
-            clicked = _click_control(ctrl, hwnd=self.hwnd)
+            clicked = self._click(ctrl)
         if clicked and self._verify_chat(kw, display, timeout=1.5):
             return True, True
 
@@ -1976,7 +2024,12 @@ class SendEngine:
             with lock:
                 self._reassert_foreground()
                 try:
-                    auto.SendKeys(("{Down}" * (local_idx + 1)) + "{Enter}", waitTime=0.08)
+                    if getattr(self, "_no_foreground_mode", False):
+                        for _ in range(local_idx + 1):
+                            self._send_vk(0x28, ctrl=False)
+                        self._send_vk(0x0D, ctrl=False)
+                    else:
+                        auto.SendKeys(("{Down}" * (local_idx + 1)) + "{Enter}", waitTime=0.08)
                 except Exception:
                     pass
             if self._verify_chat(kw, display, timeout=1.2):
@@ -1985,7 +2038,7 @@ class SendEngine:
                 with lock:
                     self._reassert_foreground()
                     try:
-                        auto.SendKeys("{Esc}", waitTime=0.1)
+                        self._send_vk(0x1B, ctrl=False, fallback_keys="{Esc}", wait_s=0.1)
                     except Exception:
                         pass
 
@@ -2026,7 +2079,7 @@ class SendEngine:
                 except Exception:
                     had_os_window = False
 
-            ensure_window_visible(self.hwnd, lock=self._lock(), fast_if_visible=True)
+            self._ensure_visible()
 
             # Step 0: 已在目标会话快路径
             if self._already_in_chat(kw, display, username=uname):
@@ -2119,7 +2172,7 @@ class SendEngine:
                             with self._lock():
                                 self._reassert_foreground()
                                 try:
-                                    auto.SendKeys("{Ctrl}f", waitTime=0.1)
+                                    self._send_vk(0x46, ctrl=True, fallback_keys="{Ctrl}f", wait_s=0.1)
                                 except Exception:
                                     pass
                             self._enter_search_query(box, q)
@@ -2140,7 +2193,11 @@ class SendEngine:
                             with self._lock():
                                 self._reassert_foreground()
                                 try:
-                                    auto.SendKeys("{Down}{Enter}", waitTime=0.08)
+                                    if getattr(self, "_no_foreground_mode", False):
+                                        self._send_vk(0x28, ctrl=False)
+                                        self._send_vk(0x0D, ctrl=False)
+                                    else:
+                                        auto.SendKeys("{Down}{Enter}", waitTime=0.08)
                                 except Exception:
                                     pass
                             if self._verify_chat(kw, display, timeout=min(1.2, max(0.3, deadline - time.monotonic()))):
@@ -2155,7 +2212,7 @@ class SendEngine:
                             with self._lock():
                                 self._reassert_foreground()
                                 try:
-                                    auto.SendKeys("{Esc}", waitTime=0.1)
+                                    self._send_vk(0x1B, ctrl=False, fallback_keys="{Esc}", wait_s=0.1)
                                 except Exception:
                                     pass
                             saw_header_mismatch = True
@@ -2207,7 +2264,7 @@ class SendEngine:
                             if (uname and s_uname == uname) or score >= 2:
                                 with self._lock():
                                     self._reassert_foreground()
-                                    _click_control(sit, hwnd=self.hwnd)
+                                    self._click(sit)
                                 if self._verify_chat(kw, display, timeout=1.5):
                                     self._last_opened_username = uname or (s_uname if self._is_id_suffix(s_uname) else None)
                                     if self._panel_present():
@@ -2296,13 +2353,13 @@ class SendEngine:
         每次进锁先重申前台焦点；操作之间的等待 sleep 一律在锁外。
         """
         lock = self._lock()
-        ensure_window_visible(self.hwnd, lock=lock, fast_if_visible=True)
+        self._ensure_visible()
         field = self._input_field()
         if field is None:
             raise RuntimeError("未找到输入框 chat_input_field")
         with lock:
             self._reassert_foreground()
-            _click_control(field, hwnd=self.hwnd)
+            self._click(field)
         time.sleep(0.2)
 
         # 清空 + 写入（无睡眠间隔，同临界区原子完成，避免并发穿插）
@@ -2315,37 +2372,49 @@ class SendEngine:
                 field.GetValuePattern().SetValue("")
             except Exception:
                 try:
-                    field.SendKeys("{Ctrl}a", waitTime=0.05)
-                    field.SendKeys("{Delete}", waitTime=0.05)
+                    if getattr(self, "_no_foreground_mode", False):
+                        self._send_vk(0x41, ctrl=True)
+                        self._send_vk(0x2E, ctrl=False)
+                    else:
+                        field.SendKeys("{Ctrl}a", waitTime=0.05)
+                        field.SendKeys("{Delete}", waitTime=0.05)
                 except Exception:
                     pass
             try:
                 field.GetValuePattern().SetValue(text)
                 wrote = True
             except Exception:
-                try:
-                    import clipboard as CB
-                    clip_res = CB.set_text(text, lock=lock)
-                    if isinstance(clip_res, tuple):
-                        ok_clip = bool(clip_res[0])
-                        clip_seq = clip_res[1] if len(clip_res) > 1 else None
-                    elif isinstance(clip_res, bool):
-                        ok_clip = clip_res
-                        clip_seq = CB.current_seq() if ok_clip and hasattr(CB, "current_seq") else None
-                    else:
-                        ok_clip = bool(clip_res)
-                        clip_seq = clip_res if isinstance(clip_res, int) else (
-                            CB.current_seq() if ok_clip and hasattr(CB, "current_seq") else None
-                        )
-                    if ok_clip:
-                        used_clipboard = True
-                        field.SendKeys("{Ctrl}v", waitTime=0.05)
-                        wrote = True
-                except Exception:
-                    wrote = False
+                if getattr(self, "_no_foreground_mode", False):
+                    try:
+                        import silent_hook as _sh
+                        if _sh.inproc_send_text(self.hwnd, text):
+                            wrote = True
+                    except Exception:
+                        wrote = False
                 if not wrote:
                     try:
-                        field.SendKeys(text, waitTime=0.02)
+                        import clipboard as CB
+                        clip_res = CB.set_text(text, lock=lock)
+                        if isinstance(clip_res, tuple):
+                            ok_clip = bool(clip_res[0])
+                            clip_seq = clip_res[1] if len(clip_res) > 1 else None
+                        elif isinstance(clip_res, bool):
+                            ok_clip = clip_res
+                            clip_seq = CB.current_seq() if ok_clip and hasattr(CB, "current_seq") else None
+                        else:
+                            ok_clip = bool(clip_res)
+                            clip_seq = clip_res if isinstance(clip_res, int) else (
+                                CB.current_seq() if ok_clip and hasattr(CB, "current_seq") else None
+                            )
+                        if ok_clip:
+                            used_clipboard = True
+                            self._send_vk(0x56, ctrl=True, fallback_keys="{Ctrl}v", target_ctrl=field, wait_s=0.05)
+                            wrote = True
+                    except Exception:
+                        wrote = False
+                if not wrote:
+                    try:
+                        self._send_chars(text, target_ctrl=field, wait_s=0.02)
                         wrote = True
                     except Exception:
                         wrote = False
@@ -2377,7 +2446,7 @@ class SendEngine:
             clicked = False
             with lock:
                 self._reassert_foreground()
-                clicked = _click_control(btn, hwnd=self.hwnd)
+                clicked = self._click(btn)
             if clicked:
                 time.sleep(0.5)
                 if self.input_is_empty():
@@ -2387,8 +2456,9 @@ class SendEngine:
         with lock:
             self._reassert_foreground()
             try:
-                field.SetFocus()
-                field.SendKeys("{Enter}", waitTime=0.1)
+                if not getattr(self, "_no_foreground_mode", False):
+                    field.SetFocus()
+                self._send_vk(0x0D, ctrl=False, fallback_keys="{Enter}", target_ctrl=field, wait_s=0.1)
                 sent = True
             except Exception:
                 sent = False
@@ -2539,7 +2609,7 @@ class SendEngine:
                     (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")) else "file"
 
         lock = self._lock()
-        ensure_window_visible(self.hwnd, lock=lock, fast_if_visible=True)
+        self._ensure_visible()
         field = self._input_field()
         if field is None:
             return False
@@ -2562,9 +2632,12 @@ class SendEngine:
             if hasattr(CB, "current_seq"):
                 clip_seq = CB.current_seq()
             try:
-                field.SetFocus()
+                if getattr(self, "_no_foreground_mode", False):
+                    self._click(field)
+                else:
+                    field.SetFocus()
                 time.sleep(0.15)
-                field.SendKeys("{Ctrl}v", waitTime=0.1)
+                self._send_vk(0x56, ctrl=True, fallback_keys="{Ctrl}v", target_ctrl=field, wait_s=0.1)
                 pasted = True
             except Exception:
                 pasted = False
@@ -2592,7 +2665,7 @@ class SendEngine:
         clicked = False
         with lock:
             self._reassert_foreground()
-            clicked = _click_control(btn, hwnd=self.hwnd)
+            clicked = self._click(btn)
             if not clicked:
                 try:
                     btn.GetInvokePattern().Invoke()
@@ -2632,6 +2705,7 @@ class SendEngine:
             lock=self._lock(),
         )
         res["silent_tier"] = s_ctx.get("tier")
+        self._no_foreground_mode = (s_ctx.get("tier") == _sh.TIER_1A_DWM)
         restored_win = False
         try:
             # 取消检查要放在最前面：一条发送最长可能几十秒，
@@ -2678,9 +2752,27 @@ class SendEngine:
                 opened = bool(opened_res)
                 open_err = str(self.last_open_error or "")
 
-            # 若在 Tier 1/2（隐身/透明）下打开会话失败，立即自动降级到 Tier 3（可见归位）重试一次
-            if not opened and not self.cancelled() and s_ctx.get("tier") in (_sh.TIER_1_CLOAK, _sh.TIER_2_LAYERED):
+            # 若在 Tier 1A（DWMWA_CLOAK 零抢焦点）下打开会话失败，先自动降级到 Tier 1B（WS_EX_LAYERED 透明可见）重试
+            if not opened and not self.cancelled() and s_ctx.get("tier") == _sh.TIER_1A_DWM:
+                if _sh.degrade_to_tier1b(s_ctx, lock=self._lock()):
+                    self._no_foreground_mode = False
+                    res["silent_tier"] = s_ctx.get("tier")
+                    self._skip_ensure_alive = True
+                    try:
+                        opened_res = self.open_chat(target, display=display, username=username)
+                    finally:
+                        self._skip_ensure_alive = False
+                    if isinstance(opened_res, tuple):
+                        opened = bool(opened_res[0])
+                        open_err = str(opened_res[1] or "") if len(opened_res) > 1 else ""
+                    else:
+                        opened = bool(opened_res)
+                        open_err = str(self.last_open_error or "")
+
+            # 若在 Tier 1A/1B/2（隐身/透明）下打开会话仍失败，立即自动降级到 Tier 3（可见归位）重试一次
+            if not opened and not self.cancelled() and s_ctx.get("tier") in (_sh.TIER_1A_DWM, _sh.TIER_1_CLOAK, _sh.TIER_2_LAYERED):
                 _sh.degrade_to_tier3(s_ctx, lock=self._lock())
+                self._no_foreground_mode = False
                 res["silent_tier"] = s_ctx.get("tier")
                 self._skip_ensure_alive = True
                 try:
@@ -2753,6 +2845,11 @@ class SendEngine:
                     res["error"] = "发送素材失败（%s）" % os.path.basename(media_path or "")
                     return res
 
+            if not text_ok and not self.cancelled() and s_ctx.get("tier") in (_sh.TIER_1A_DWM, _sh.TIER_1_CLOAK, _sh.TIER_2_LAYERED):
+                _sh.degrade_to_tier3(s_ctx, lock=self._lock())
+                self._no_foreground_mode = False
+                res["silent_tier"] = s_ctx.get("tier")
+                text_ok = _do_text()
             if not text_ok:
                 res["error"] = "写入输入框或触发发送失败"
                 return res
@@ -2776,7 +2873,7 @@ class SendEngine:
 
             shot_taken = False
             if shot_path and (cleared or not verify):
-                if s_ctx.get("tier") in (_sh.TIER_1_CLOAK, _sh.TIER_2_LAYERED):
+                if s_ctx.get("tier") in (_sh.TIER_1A_DWM, _sh.TIER_1_CLOAK, _sh.TIER_2_LAYERED):
                     # 截图前先临时解除隐身/半透明，保证抓到完整聊天画面后再恢复原窗口
                     _sh.exit_silent_session(
                         {"tier": s_ctx["tier"], "hwnd": self.hwnd, "orig_ex": s_ctx.get("orig_ex"), "win_state": None},
@@ -2809,7 +2906,7 @@ class SendEngine:
 
             if shot_path and not shot_taken:
                 if use_silent and restored_win:
-                    ensure_window_visible(self.hwnd, lock=self._lock(), fast_if_visible=True)
+                    self._ensure_visible()
                 res["shot"] = shot_path if capture_window(self.hwnd, shot_path) else None
                 if use_silent and s_ctx.get("win_state") is not None:
                     restore_window_state(self.hwnd, s_ctx["win_state"], lock=self._lock())
@@ -2826,6 +2923,7 @@ class SendEngine:
             res["error"] = str(exc)
             return res
         finally:
+            self._no_foreground_mode = False
             if not restored_win:
                 _sh.exit_silent_session(s_ctx, lock=self._lock())
             self._send_count = getattr(self, "_send_count", 0) + 1

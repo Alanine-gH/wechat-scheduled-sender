@@ -42,7 +42,13 @@ CMD_PING = 2
 CMD_FOCUS_SPOOF = 3
 CMD_IAT_INSTALL = 4
 CMD_IAT_REMOVE = 5
+CMD_CLOAK_DWM_ON = 10
+CMD_CLOAK_DWM_OFF = 11
+CMD_CLICK_AT = 12
+CMD_SEND_KEY = 13
+CMD_SEND_UNICHAR = 14
 
+TIER_1A_DWM = "tier1a_dwm_inproc"
 TIER_1_CLOAK = "tier1_cloak"
 TIER_2_LAYERED = "tier2_layered"
 TIER_3_RESTORE = "tier3_restore"
@@ -164,6 +170,17 @@ def release_hook() -> None:
             _HOOK_HANDLE = None
 
 
+def _try_enable_tier1a_dwm(hwnd: int, dll_path: Optional[str] = None) -> bool:
+    if not _attach_cloak_hook(hwnd, dll_path=dll_path):
+        return False
+    return _send_ctl(hwnd, CMD_CLOAK_DWM_ON, 1)
+
+
+def _disable_tier1a_dwm(hwnd: int) -> None:
+    if _HOOK_HANDLE is not None and hwnd:
+        _send_ctl(hwnd, CMD_CLOAK_DWM_OFF, 0)
+
+
 def _try_enable_tier1(hwnd: int, focus_spoof: bool = False, dll_path: Optional[str] = None) -> bool:
     if not _attach_cloak_hook(hwnd, dll_path=dll_path):
         return False
@@ -173,6 +190,60 @@ def _try_enable_tier1(hwnd: int, focus_spoof: bool = False, dll_path: Optional[s
 def _disable_tier1(hwnd: int) -> None:
     if _HOOK_HANDLE is not None and hwnd:
         _send_ctl(hwnd, CMD_CLOAK_OFF, 0)
+
+
+def inproc_click_control(hwnd: int, ctrl: Any) -> bool:
+    """Route 2A：通过进程内 PostMessage/SendMessage 点击控件（不抢全局前台、不移动鼠标）。"""
+    if not hwnd or ctrl is None or not _is_real_win32gui():
+        return False
+    try:
+        rect = getattr(ctrl, "BoundingRectangle", None)
+        if rect is None:
+            return False
+        sx = int((rect.left + rect.right) / 2)
+        sy = int((rect.top + rect.bottom) / 2)
+        if (rect.right - rect.left) <= 0 or (rect.bottom - rect.top) <= 0:
+            return False
+        pt = wintypes.POINT(sx, sy)
+        if not ctypes.windll.user32.ScreenToClient(wintypes.HWND(hwnd), ctypes.byref(pt)):
+            return False
+        lp = (int(pt.x) & 0xFFFF) | ((int(pt.y) & 0xFFFF) << 16)
+        return _send_ctl(hwnd, CMD_CLICK_AT, lp)
+    except Exception:
+        return False
+
+
+def inproc_send_key(hwnd: int, vk: int, ctrl: bool = False) -> bool:
+    """Route 2A：进程内伪造激活/Ctrl状态并投递按键（不抢全局前台）。"""
+    if not hwnd or not _is_real_win32gui():
+        return False
+    lp = (int(vk) & 0xFFFF) | (0x10000 if ctrl else 0)
+    return _send_ctl(hwnd, CMD_SEND_KEY, lp)
+
+
+def inproc_send_text(hwnd: int, text: str) -> bool:
+    """Route 2A：进程内逐字符投递 WM_CHAR（不碰剪贴板、不抢全局前台）。"""
+    if not hwnd or not text or not _is_real_win32gui():
+        return False
+    for ch in text:
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            if not inproc_send_key(hwnd, 0x0D, ctrl=False):
+                return False
+            continue
+        code = ord(ch)
+        if code > 0xFFFF:
+            # surrogate pair
+            b = ch.encode("utf-16-le")
+            for i in range(0, len(b), 2):
+                u16 = int.from_bytes(b[i:i + 2], "little")
+                if not _send_ctl(hwnd, CMD_SEND_UNICHAR, u16):
+                    return False
+        else:
+            if not _send_ctl(hwnd, CMD_SEND_UNICHAR, code):
+                return False
+    return True
 
 
 def _try_enable_tier2_layered(hwnd: int) -> Optional[int]:
@@ -236,7 +307,9 @@ def enter_silent_session(
     orig_ex: Optional[int] = None
 
     with _sender_mod._resolve_lock(lock):
-        if use_hook and _try_enable_tier1(hwnd, focus_spoof=focus_spoof, dll_path=dll_path):
+        if use_hook and _try_enable_tier1a_dwm(hwnd, dll_path=dll_path):
+            tier = TIER_1A_DWM
+        elif use_hook and _try_enable_tier1(hwnd, focus_spoof=focus_spoof, dll_path=dll_path):
             tier = TIER_1_CLOAK
         else:
             orig_ex = _try_enable_tier2_layered(hwnd)
@@ -251,18 +324,41 @@ def enter_silent_session(
     }
 
 
+def degrade_to_tier1b(ctx: Optional[Dict[str, Any]], lock: Any = None) -> bool:
+    """从 Tier 1A (DWMWA_CLOAK 零抢焦点) 降级到 Tier 1B (WS_EX_LAYERED 透明可见)。"""
+    if not ctx or ctx.get("tier") != TIER_1A_DWM:
+        return False
+    hwnd = int(ctx.get("hwnd") or 0)
+    import sender as _sender_mod
+
+    with _sender_mod._resolve_lock(lock):
+        _disable_tier1a_dwm(hwnd)
+        if _try_enable_tier1(hwnd, focus_spoof=False):
+            ctx["tier"] = TIER_1_CLOAK
+            return True
+        orig_ex = _try_enable_tier2_layered(hwnd)
+        if orig_ex is not None:
+            ctx["tier"] = TIER_2_LAYERED
+            ctx["orig_ex"] = orig_ex
+            return True
+    ctx["tier"] = TIER_3_RESTORE
+    return False
+
+
 def degrade_to_tier3(ctx: Optional[Dict[str, Any]], lock: Any = None) -> None:
-    """运行期从 Tier 1/2 自动降级到 Tier 3（保持当前窗口醒着，仅解除隐身/透明）。"""
+    """运行期从 Tier 1A/1B/2 自动降级到 Tier 3（保持当前窗口醒着，仅解除隐身/透明）。"""
     if not ctx:
         return
     tier = ctx.get("tier")
-    if tier not in (TIER_1_CLOAK, TIER_2_LAYERED):
+    if tier not in (TIER_1A_DWM, TIER_1_CLOAK, TIER_2_LAYERED):
         return
     hwnd = int(ctx.get("hwnd") or 0)
     import sender as _sender_mod
 
     with _sender_mod._resolve_lock(lock):
-        if tier == TIER_1_CLOAK:
+        if tier == TIER_1A_DWM:
+            _disable_tier1a_dwm(hwnd)
+        elif tier == TIER_1_CLOAK:
             _disable_tier1(hwnd)
         elif tier == TIER_2_LAYERED:
             _disable_tier2_layered(hwnd, ctx.get("orig_ex"))
@@ -281,7 +377,9 @@ def exit_silent_session(ctx: Optional[Dict[str, Any]], lock: Any = None) -> None
     import sender as _sender_mod
 
     with _sender_mod._resolve_lock(lock):
-        if tier == TIER_1_CLOAK:
+        if tier == TIER_1A_DWM:
+            _disable_tier1a_dwm(hwnd)
+        elif tier == TIER_1_CLOAK:
             _disable_tier1(hwnd)
         elif tier == TIER_2_LAYERED:
             _disable_tier2_layered(hwnd, ctx.get("orig_ex"))
