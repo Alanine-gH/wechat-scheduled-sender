@@ -13,10 +13,20 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 SETTINGS_FILE = "settings.json"
+
+INTERVAL_UNIT = "seconds"
+INTERVAL_MIN_BOUND = 1
+INTERVAL_MAX_BOUND = 36000
+DEFAULT_INTERVAL_MIN = 180
+DEFAULT_INTERVAL_MAX = 300
+
+_INT_STR_RE = re.compile(r"^[+-]?\d+$")
 
 WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
@@ -46,8 +56,9 @@ DEFAULTS: Dict[str, Any] = {
     "max_fail_streak": 3,                # 连续失败 N 条即中止，0=不中止
 
     # 节奏
-    "interval_min": 3.5,                 # 相邻两条间隔下限（分钟）
-    "interval_max": 6.5,                 # 相邻两条间隔上限（分钟）
+    "interval_unit": INTERVAL_UNIT,      # 间隔单位标记（固定 seconds，用于旧版分钟配置迁移）
+    "interval_min": DEFAULT_INTERVAL_MIN,  # 相邻两条间隔下限（整数秒）
+    "interval_max": DEFAULT_INTERVAL_MAX,  # 相邻两条间隔上限（整数秒）
     "cooldown_every": 0,                 # 每发 N 条强制休息一次，0=关
     "cooldown_seconds": 60,              # 休息时长（秒）
 
@@ -110,14 +121,14 @@ PRIMARY_GROUPS = ("节奏", "限额", "可靠性", "微信连接")
 
 SCHEMA: List[Dict[str, Any]] = [
     # ── 节奏（主要） ──
-    {"key": "interval_min", "group": "节奏", "label": "间隔下限（分钟）", "type": "number",
-     "min": 0.1, "max": 600, "step": 0.1, "help": "相邻两条之间随机等待的下限",
-     "desc": "控制连续发送两条消息之间的最短等待时间。每次发送完成后，程序会在「间隔下限」与「间隔上限」之间随机抽取一个等待时长，模拟人工操作节奏。\n"
-             "建议一般设为 3~5 分钟；若仅做小范围测试，可临时调小到 0.1~0.5 分钟，正式批量群发时切勿设得过短以免触发微信风控。"},
-    {"key": "interval_max", "group": "节奏", "label": "间隔上限（分钟）", "type": "number",
-     "min": 0.1, "max": 600, "step": 0.1, "help": "相邻两条之间随机等待的上限",
-     "desc": "控制连续发送两条消息之间的最长等待时间，与「间隔下限」共同组成随机等待区间。\n"
-             "若上限小于下限，程序会自动按较小值对齐；适当拉大上下限差距可以让每次发送的时间点更自然。"},
+    {"key": "interval_min", "group": "节奏", "label": "间隔下限（秒）", "type": "number",
+     "min": INTERVAL_MIN_BOUND, "max": INTERVAL_MAX_BOUND, "step": 1, "integer": True,
+     "help": "相邻两条之间随机等待的整数秒下限",
+     "desc": "两条消息之间最少等待的整数秒数。正式批量发送建议设为 180~300 秒（3~5 分钟）以降低风控风险；小范围测试可设为 1~30 秒。"},
+    {"key": "interval_max", "group": "节奏", "label": "间隔上限（秒）", "type": "number",
+     "min": INTERVAL_MIN_BOUND, "max": INTERVAL_MAX_BOUND, "step": 1, "integer": True,
+     "help": "相邻两条之间随机等待的整数秒上限",
+     "desc": "两条消息之间最多等待的整数秒数；实际每次等待在 [下限, 上限] 之间随机取整数秒。"},
     {"key": "cooldown_every", "group": "节奏", "label": "每 N 条休息一次", "type": "number",
      "min": 0, "max": 999, "help": "一口气连发几十条最像机器人，0 = 关闭",
      "desc": "累计成功或尝试发送满指定条数后，强制进入一次较长时间的休息，再继续后续发送任务。\n"
@@ -295,20 +306,86 @@ def _path(data_dir: str) -> str:
     return os.path.join(data_dir, SETTINGS_FILE)
 
 
+def parse_strict_int(
+    raw: Any,
+    label: str = "值",
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
+) -> Tuple[bool, Optional[int], str]:
+    """严格解析整数（拒绝 bool、NaN/Inf、小数、科学计数法及小数字符串如 '5.0'）。"""
+    if raw is None or isinstance(raw, bool):
+        return False, None, "%s 必须为整数" % label
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or raw != int(raw):
+            return False, None, "%s 必须为整数" % label
+        val = int(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not _INT_STR_RE.fullmatch(s):
+            return False, None, "%s 必须为整数" % label
+        val = int(s)
+    else:
+        return False, None, "%s 必须为整数" % label
+
+    if lo is not None and val < lo:
+        return False, None, "%s 不能小于 %s" % (label, lo)
+    if hi is not None and val > hi:
+        return False, None, "%s 不能大于 %s" % (label, hi)
+    return True, val, ""
+
+
+def validate_interval_bounds(
+    raw_min: Any,
+    raw_max: Any,
+    *,
+    lo: int = INTERVAL_MIN_BOUND,
+    hi: int = INTERVAL_MAX_BOUND,
+) -> Tuple[bool, Optional[int], Optional[int], str]:
+    """严格校验消息间隔下限与上限（整数秒，且 min <= max）。"""
+    ok1, v_min, err1 = parse_strict_int(raw_min, label="间隔下限（秒）", lo=lo, hi=hi)
+    if not ok1:
+        return False, None, None, err1
+    ok2, v_max, err2 = parse_strict_int(raw_max, label="间隔上限（秒）", lo=lo, hi=hi)
+    if not ok2:
+        return False, None, None, err2
+    assert v_min is not None and v_max is not None
+    if v_min > v_max:
+        return False, None, None, "间隔下限（秒）不能大于间隔上限（秒）"
+    return True, v_min, v_max, ""
+
+
 def load(data_dir: str) -> Dict[str, Any]:
     """读配置：以默认值为底，用文件里的值覆盖。
 
-    这样新增设置项时老配置文件不会缺键，取值处也不必到处写 `or 默认值`。
+    若检测到旧版以分钟为单位的配置（缺少 ``interval_unit == "seconds"``），
+    丢弃旧的分钟值 ``interval_min`` / ``interval_max`` 并重置为默认整数秒。
     """
     out = dict(DEFAULTS)
     try:
         with open(_path(data_dir), "r", encoding="utf-8") as f:
-            saved = json.load(f) or {}
+            loaded = json.load(f)
+            saved = loaded if isinstance(loaded, dict) else {}
     except Exception:
         saved = {}
     for k, v in saved.items():
-        if k in DEFAULTS:
+        if k in DEFAULTS and k not in ("interval_unit", "interval_min", "interval_max"):
             out[k] = v
+
+    if saved.get("interval_unit") == INTERVAL_UNIT:
+        ok_min, v_min, _ = coerce("interval_min", saved.get("interval_min"))
+        ok_max, v_max, _ = coerce("interval_max", saved.get("interval_max"))
+        i_min = v_min if ok_min else DEFAULTS["interval_min"]
+        i_max = v_max if ok_max else DEFAULTS["interval_max"]
+        if i_min > i_max:
+            i_max = max(i_min, i_max)
+        out["interval_min"] = i_min
+        out["interval_max"] = i_max
+    else:
+        out["interval_min"] = DEFAULTS["interval_min"]
+        out["interval_max"] = DEFAULTS["interval_max"]
+    out["interval_unit"] = INTERVAL_UNIT
     return out
 
 
@@ -327,9 +404,20 @@ def coerce(key: str, raw: Any) -> Tuple[bool, Any, str]:
             return True, raw, ""
         return True, str(raw).lower() in ("1", "true", "yes", "on"), ""
     if t == "number":
+        if spec.get("integer"):
+            return parse_strict_int(
+                raw,
+                label=spec.get("label", key),
+                lo=spec.get("min"),
+                hi=spec.get("max"),
+            )
+        if isinstance(raw, bool):
+            return False, None, "%s 需要是数字" % spec.get("label", key)
         try:
             v = float(raw)
         except Exception:
+            return False, None, "%s 需要是数字" % spec.get("label", key)
+        if not math.isfinite(v):
             return False, None, "%s 需要是数字" % spec.get("label", key)
         lo, hi = spec.get("min"), spec.get("max")
         if lo is not None and v < lo:
@@ -369,11 +457,19 @@ def save(data_dir: str, patch: Dict[str, Any]) -> Dict[str, Any]:
 
     只接受 SCHEMA 里声明过的键 —— 防止拼错的键悄悄写进配置文件
     （写进去不会报错，但永远不生效，最难查）。
+    任意一项校验失败（或区间下限大于上限）时不写盘。
     """
     cur = load(data_dir)
     saved: Dict[str, Any] = {}
     errors: Dict[str, str] = {}
     for k, v in (patch or {}).items():
+        if k == "interval_unit":
+            if v != INTERVAL_UNIT:
+                errors[k] = "interval_unit 固定为 %s，不允许修改" % INTERVAL_UNIT
+            else:
+                cur[k] = INTERVAL_UNIT
+                saved[k] = INTERVAL_UNIT
+            continue
         if k not in DEFAULTS:
             errors[k] = "未知设置项"
             continue
@@ -389,13 +485,20 @@ def save(data_dir: str, patch: Dict[str, Any]) -> Dict[str, Any]:
         cur[k] = val
         saved[k] = val
 
+    cur["interval_unit"] = INTERVAL_UNIT
+    if cur["interval_min"] > cur["interval_max"]:
+        errors.setdefault("interval_max", "间隔上限（秒）不能小于间隔下限（秒）")
+
+    if errors:
+        return {"ok": False, "saved": {}, "errors": errors, "settings": cur}
+
     os.makedirs(data_dir, exist_ok=True)
     try:
         with open(_path(data_dir), "w", encoding="utf-8") as f:
             json.dump(cur, f, ensure_ascii=False, indent=2)
     except Exception as exc:
         return {"ok": False, "saved": {}, "errors": {"_io": str(exc)}, "settings": cur}
-    return {"ok": not errors, "saved": saved, "errors": errors, "settings": cur}
+    return {"ok": True, "saved": saved, "errors": {}, "settings": cur}
 
 
 def reset(data_dir: str, keys: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -407,6 +510,9 @@ def reset(data_dir: str, keys: Optional[List[str]] = None) -> Dict[str, Any]:
         for k in keys:
             if k in DEFAULTS:
                 cur[k] = DEFAULTS[k]
+    cur["interval_unit"] = INTERVAL_UNIT
+    if cur["interval_min"] > cur["interval_max"]:
+        cur["interval_max"] = cur["interval_min"]
     os.makedirs(data_dir, exist_ok=True)
     with open(_path(data_dir), "w", encoding="utf-8") as f:
         json.dump(cur, f, ensure_ascii=False, indent=2)

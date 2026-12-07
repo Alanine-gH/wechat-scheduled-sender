@@ -10,12 +10,24 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
 import types
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
+
+
+_SIM_STRIP_RE = re.compile(
+    r"[\s\u200b-\u200f\u2028-\u202f\u20d0-\u20ff\u2600-\u27bf\ufe0e\ufe0f"
+    r"\U0001F000-\U0001FAFF"
+    r"【】\[\]（）()<>《》「」『』·、，,。.：:；;！!？?…\-—_=+*#@/\\|~^&%$'\"`^]+"
+)
+
+
+def _sim_normalize(s: Optional[str]) -> str:
+    return _SIM_STRIP_RE.sub("", s or "").lower()
 
 
 class _Rect:
@@ -39,6 +51,9 @@ class SimInstance:
         self.tid: int = int(cfg.get("tid") or (self.pid + 1))
         self.title: str = str(cfg.get("title") or "微信")
         self.cls: str = str(cfg.get("cls") or "Qt51514QWindowIcon")
+        self.client_type: str = str(
+            cfg.get("client_type") or ("3x" if "WeChatMainWndForPC" in self.cls else "4x")
+        )
         rect = cfg.get("rect") or [100, 100, 1100, 800]
         self.rect: Tuple[int, int, int, int] = (
             int(rect[0]),
@@ -53,10 +68,19 @@ class SimInstance:
         self.wxid: str = str(cfg.get("wxid") or "")
         self.nickname: str = str(cfg.get("nickname") or "")
         self.master_key_hex: str = str(cfg.get("master_key_hex") or "")
-        self.exe: str = str(cfg.get("exe") or r"C:\MockWeChat\4.2.0.13\Weixin.exe")
+        default_exe = (
+            r"C:\MockWeChat\3.9.10.27\WeChat.exe"
+            if self.client_type == "3x"
+            else r"C:\MockWeChat\4.2.0.13\Weixin.exe"
+        )
+        self.exe: str = str(cfg.get("exe") or default_exe)
         self.sessions: List[Dict[str, str]] = list(cfg.get("sessions") or [])
         self.page_size: int = int(cfg.get("page_size") or 9)
         self.scroll_offset: int = 0
+        self.search_focused: bool = False
+        self.search_query: str = ""
+        self.search_open: bool = False
+        self.search_sel_idx: int = -1
         self.current_chat_name: str = ""
         self.current_chat_username: str = ""
         self.input_text: str = ""
@@ -415,17 +439,167 @@ class _MockSessionList(_BaseMockControl):
 
 class _MockSendButton(_BaseMockControl):
     ControlTypeName = "ButtonControl"
-    ClassName = "mmui::XOutlineButton"
-    Name = "发送"
+
+    @property
+    def ClassName(self) -> str:
+        return "Button" if self._inst.client_type == "3x" else "mmui::XOutlineButton"
+
+    @property
+    def Name(self) -> str:
+        return "发送(S)" if self._inst.client_type == "3x" else "发送"
 
     def Exists(self, maxSearchSeconds: float = 0.0, searchIntervalSeconds: float = 0.2) -> bool:
-        return self._inst.gate_active and bool(self._inst.input_text.strip() or self._inst.staged_media)
+        ready = self._inst.client_type == "3x" or self._inst.gate_active
+        return ready and bool(self._inst.input_text.strip() or self._inst.staged_media)
 
     def Click(self) -> None:
         with self._state.critical("uia_input", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail="send_btn"):
             self._state.check_foreground(self._inst, "Click:send_btn")
             self._state.focused_hwnd = self._inst.hwnd
             _commit_mock_send(self._state, self._inst)
+
+
+class _MockSearchValuePattern:
+    def __init__(self, state: SimOSState, inst: SimInstance):
+        self._state = state
+        self._inst = inst
+
+    @property
+    def Value(self) -> str:
+        return self._inst.search_query
+
+    def SetValue(self, text: str) -> None:
+        with self._state.critical("uia_input", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail="SearchSetValue"):
+            self._inst.search_query = str(text or "")
+            self._inst.search_open = bool(self._inst.search_query)
+            self._inst.search_sel_idx = -1
+
+
+class _MockSearchBox(_BaseMockControl):
+    ControlTypeName = "EditControl"
+    AutomationId = "search_input"
+    Name = "搜索"
+
+    @property
+    def ClassName(self) -> str:
+        return "Edit" if self._inst.client_type == "3x" else "mmui::XValidatorTextEdit"
+
+    @property
+    def BoundingRectangle(self) -> _Rect:
+        l, t, _r, _b = self._inst.rect
+        return _Rect(l + 60, t + 12, l + 240, t + 40)
+
+    def Exists(self, maxSearchSeconds: float = 0.0, searchIntervalSeconds: float = 0.2) -> bool:
+        return self._inst.client_type == "3x" or self._inst.gate_active
+
+    def SetFocus(self) -> None:
+        with self._state.critical("uia_input", hwnd=self._inst.hwnd, delay_s=self._state.op_delay_s, detail="SetFocus:search_input"):
+            self._state.focused_hwnd = self._inst.hwnd
+            self._inst.search_focused = True
+
+    def Click(self) -> None:
+        with self._state.critical("uia_input", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail="Click:search_input"):
+            self._state.check_foreground(self._inst, "Click:search_input")
+            self._state.focused_hwnd = self._inst.hwnd
+            self._inst.search_focused = True
+
+    def GetValuePattern(self):
+        return _MockSearchValuePattern(self._state, self._inst)
+
+
+class _MockSearchFieldContainer(_BaseMockControl):
+    ControlTypeName = "GroupControl"
+    ClassName = "mmui::XSearchField"
+
+    def Exists(self, maxSearchSeconds: float = 0.0, searchIntervalSeconds: float = 0.2) -> bool:
+        return self._inst.gate_active
+
+    def EditControl(self, searchDepth: int = 6, AutomationId: str = "", ClassName: str = "", Name: str = ""):
+        return _MockSearchBox(self._state, self._inst)
+
+    def GetChildren(self) -> List[Any]:
+        return [_MockSearchBox(self._state, self._inst)]
+
+
+class _MockSearchItem(_BaseMockControl):
+    ControlTypeName = "ListItemControl"
+
+    def __init__(self, state: SimOSState, inst: SimInstance, sess: Dict[str, str]):
+        super().__init__(state, inst)
+        self._sess = sess
+        self.username = sess["username"]
+        self.AutomationId = f"search_item_{self.username}"
+        self.Name = sess["name"]
+        self.ClassName = "ListItem" if inst.client_type == "3x" else "mmui::SearchItemCell"
+
+    def Click(self) -> None:
+        with self._state.critical("uia_input", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail=self.AutomationId):
+            self._state.check_foreground(self._inst, f"Click:{self.AutomationId}")
+            self._state.focused_hwnd = self._inst.hwnd
+            self._inst.current_chat_name = self.Name
+            self._inst.current_chat_username = self.username
+            self._inst.search_open = False
+            self._inst.search_focused = False
+            self._inst.search_query = ""
+            self._inst.search_sel_idx = -1
+            self._state.open_chat_clicks.append(
+                {
+                    "hwnd": self._inst.hwnd,
+                    "account": self._inst.account,
+                    "automation_id": self.AutomationId,
+                    "name": self.Name,
+                    "username": self.username,
+                }
+            )
+            self._state.trace(
+                "open_chat_click",
+                hwnd=self._inst.hwnd,
+                account=self._inst.account,
+                automation_id=self.AutomationId,
+                name=self.Name,
+                username=self.username,
+            )
+            self._state.snapshot_state()
+
+
+class _MockSearchNetworkItem(_BaseMockControl):
+    ControlTypeName = "ListItemControl"
+    AutomationId = "search_network_item"
+    ClassName = "mmui::SearchNetworkCell"
+
+    @property
+    def Name(self) -> str:
+        return f"搜索网络结果 {self._inst.search_query}"
+
+    def Click(self) -> None:
+        with self._state.critical("uia_input", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail="Click:search_network_item"):
+            self._state.check_foreground(self._inst, "Click:search_network_item")
+            self._inst.current_chat_name = "搜一搜"
+            self._inst.current_chat_username = ""
+
+
+class _MockSearchList(_BaseMockControl):
+    ControlTypeName = "ListControl"
+    AutomationId = "search_list"
+    Name = "搜索结果"
+    ClassName = "mmui::SearchList"
+
+    def Exists(self, maxSearchSeconds: float = 0.0, searchIntervalSeconds: float = 0.2) -> bool:
+        ready = self._inst.client_type == "3x" or self._inst.gate_active
+        return ready and self._inst.search_open and bool(self._inst.search_query)
+
+    def GetChildren(self) -> List[Any]:
+        if not self.Exists():
+            return []
+        q_raw = (self._inst.search_query or "").strip().lower()
+        q_norm = _sim_normalize(self._inst.search_query)
+        matched: List[Any] = []
+        for s in self._inst.sessions:
+            nm = s.get("name") or ""
+            if (q_raw and q_raw in nm.lower()) or (q_norm and q_norm in _sim_normalize(nm)):
+                matched.append(_MockSearchItem(self._state, self._inst, s))
+        matched.append(_MockSearchNetworkItem(self._state, self._inst))
+        return matched
 
 
 class _MockChatInputView(_BaseMockControl):
@@ -443,18 +617,41 @@ class _MockChatInputView(_BaseMockControl):
 
 class _MockChatInputField(_BaseMockControl):
     ControlTypeName = "EditControl"
-    ClassName = "mmui::ChatInputField"
+
+    @property
+    def ClassName(self) -> str:
+        return "Edit" if self._inst.client_type == "3x" else "mmui::ChatInputField"
 
     @property
     def Name(self) -> str:
+        if self._inst.client_type == "3x":
+            return self._inst.current_chat_name or "输入"
         return self._inst.current_chat_name
 
+    @property
+    def BoundingRectangle(self) -> _Rect:
+        l, t, r, b = self._inst.rect
+        w = max(200, r - l)
+        return _Rect(l + int(w * 0.32), max(t + 120, b - 140), r - 20, b - 20)
+
     def Exists(self, maxSearchSeconds: float = 0.0, searchIntervalSeconds: float = 0.2) -> bool:
-        return self._inst.gate_active
+        return self._inst.client_type == "3x" or self._inst.gate_active
+
+    def Click(self) -> None:
+        with self._state.critical("uia_input", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail="Click:ChatInputField"):
+            self._state.check_foreground(self._inst, "Click:ChatInputField")
+            self._state.focused_hwnd = self._inst.hwnd
+            self._inst.search_focused = False
+
+    def SetFocus(self) -> None:
+        with self._state.critical("uia_input", hwnd=self._inst.hwnd, delay_s=self._state.op_delay_s, detail="SetFocus:ChatInputField"):
+            self._state.focused_hwnd = self._inst.hwnd
+            self._inst.search_focused = False
 
     def SendKeys(self, keys: str, waitTime: float = 0.05) -> None:
         with self._state.critical("sendkeys", hwnd=self._inst.hwnd, delay_s=self._state.send_delay_s, detail=keys):
             self._state.check_foreground(self._inst, f"ChatInputField.SendKeys:{keys}")
+            self._inst.search_focused = False
             _handle_sendkeys(self._state, self._inst, keys)
 
 
@@ -472,6 +669,8 @@ class _MockWindowControl(_BaseMockControl):
 
     @property
     def ClassName(self) -> str:
+        if self._inst.client_type == "3x":
+            return "WeChatMainWndForPC"
         return "mmui::MainWindow" if self._inst.gate_active else self._inst.cls
 
     @property
@@ -479,34 +678,56 @@ class _MockWindowControl(_BaseMockControl):
         return self._inst.title
 
     def GetChildren(self) -> List[Any]:
+        if self._inst.client_type == "3x":
+            return [
+                _MockSearchBox(self._state, self._inst),
+                _MockSearchList(self._state, self._inst),
+                _MockChatInputField(self._state, self._inst),
+                _MockSendButton(self._state, self._inst),
+            ]
         if not self._inst.gate_active:
             return []
         return [
             _MockMainView(self._state, self._inst),
+            _MockSearchFieldContainer(self._state, self._inst),
+            _MockSearchBox(self._state, self._inst),
+            _MockSearchList(self._state, self._inst),
             _MockSessionList(self._state, self._inst),
             _MockChatInputView(self._state, self._inst),
             _MockChatInputField(self._state, self._inst),
         ]
 
     def GroupControl(self, searchDepth: int = 30, AutomationId: str = "", ClassName: str = "", Name: str = ""):
+        if self._inst.client_type == "3x":
+            return _NullControl(self._state, self._inst)
         if AutomationId == "MainView":
             return _MockMainView(self._state, self._inst)
         if ClassName == "mmui::ChatInputView":
             return _MockChatInputView(self._state, self._inst)
+        if ClassName == "mmui::XSearchField":
+            return _MockSearchFieldContainer(self._state, self._inst)
         return _NullControl(self._state, self._inst)
 
     def ListControl(self, searchDepth: int = 30, AutomationId: str = "", ClassName: str = "", Name: str = ""):
-        if AutomationId == "session_list":
+        if AutomationId == "search_list" or (self._inst.client_type == "3x" and Name in ("搜索结果", "Search Results")):
+            return _MockSearchList(self._state, self._inst)
+        if AutomationId == "session_list" or (self._inst.client_type == "3x" and Name in ("会话", "会话列表", "Chats")):
             return _MockSessionList(self._state, self._inst)
         return _NullControl(self._state, self._inst)
 
     def EditControl(self, searchDepth: int = 30, AutomationId: str = "", ClassName: str = "", Name: str = ""):
-        if ClassName == "mmui::ChatInputField":
+        if (
+            AutomationId in ("search_input", "search_field", "search_edit")
+            or ClassName == "mmui::XValidatorTextEdit"
+            or Name in ("搜索", "Search")
+        ):
+            return _MockSearchBox(self._state, self._inst)
+        if ClassName == "mmui::ChatInputField" or (self._inst.client_type == "3x" and Name in ("输入", "Input")):
             return _MockChatInputField(self._state, self._inst)
         return _NullControl(self._state, self._inst)
 
     def ButtonControl(self, searchDepth: int = 30, AutomationId: str = "", ClassName: str = "", Name: str = ""):
-        if Name == "发送":
+        if Name in ("发送", "发送(S)"):
             return _MockSendButton(self._state, self._inst)
         return _NullControl(self._state, self._inst)
 
@@ -514,22 +735,56 @@ class _MockWindowControl(_BaseMockControl):
 def _handle_sendkeys(state: SimOSState, inst: SimInstance, keys: str) -> None:
     if "{Home}" in keys:
         inst.scroll_offset = 0
-    elif "{PageDown}" in keys:
+    if "{PageDown}" in keys:
         nxt = inst.scroll_offset + inst.page_size
         if nxt < len(inst.sessions):
             inst.scroll_offset = nxt
-    elif "{Ctrl}a" in keys:
-        pass
-    elif "{Delete}" in keys:
-        inst.input_text = ""
-        inst.staged_media = None
-    elif "{Ctrl}v" in keys:
+    if "{Ctrl}f" in keys:
+        inst.search_focused = True
+        inst.search_open = True
+        inst.search_sel_idx = -1
+    if "{Ctrl}a" in keys and "{BackSpace}" in keys:
+        if inst.search_focused:
+            inst.search_query = ""
+            inst.search_sel_idx = -1
+    elif "{BackSpace}" in keys:
+        if inst.search_focused:
+            inst.search_query = inst.search_query[:-1]
+            inst.search_sel_idx = -1
+    if "{Delete}" in keys:
+        if inst.search_focused:
+            inst.search_query = ""
+            inst.search_sel_idx = -1
+        else:
+            inst.input_text = ""
+            inst.staged_media = None
+    if "{Ctrl}v" in keys:
         state.check_clipboard_for_paste(inst)
         if state.clipboard_data is not None:
-            inst.staged_media = dict(state.clipboard_data)
-    elif "{Enter}" in keys:
-        if inst.input_text.strip() or inst.staged_media:
+            if inst.search_focused and state.clipboard_data.get("format") == 13:
+                inst.search_query = str(state.clipboard_data.get("text") or "")
+                inst.search_open = True
+                inst.search_sel_idx = -1
+            elif not inst.search_focused:
+                inst.staged_media = dict(state.clipboard_data)
+    if "{Down}" in keys and inst.search_focused and inst.search_open:
+        cnt = keys.count("{Down}")
+        inst.search_sel_idx += cnt
+    if "{Enter}" in keys:
+        if inst.search_focused and inst.search_open:
+            children = _MockSearchList(state, inst).GetChildren()
+            if 0 <= inst.search_sel_idx < len(children):
+                children[inst.search_sel_idx].Click()
+            else:
+                inst.current_chat_name = "搜一搜"
+                inst.current_chat_username = ""
+        elif inst.input_text.strip() or inst.staged_media:
             _commit_mock_send(state, inst)
+    if "{Esc}" in keys:
+        inst.search_open = False
+        inst.search_focused = False
+        inst.search_query = ""
+        inst.search_sel_idx = -1
 
 
 def _commit_mock_send(state: SimOSState, inst: SimInstance) -> None:
@@ -624,6 +879,7 @@ def install(config: Dict[str, Any]) -> SimOSState:
     win32con.SW_SHOWNORMAL = 1
     win32con.SW_HIDE = 0
     win32con.CF_DIB = 8
+    win32con.CF_UNICODETEXT = 13
     win32con.CF_HDROP = 15
     sys.modules["win32con"] = win32con
 
@@ -780,9 +1036,18 @@ def install(config: Dict[str, Any]) -> SimOSState:
     def SetClipboardData(fmt, data):
         sz = len(data) if hasattr(data, "__len__") else 0
         tid = threading.get_ident()
+        text_val = None
+        if int(fmt) == 13:
+            if isinstance(data, (bytes, bytearray)):
+                text_val = bytes(data).decode("utf-16-le", errors="ignore").rstrip("\x00")
+            else:
+                text_val = str(data or "")
         with state._lock:
             writer_hwnd = state._clipboard_open_hwnd if state._clipboard_open_hwnd is not None else state.foreground_hwnd
-            state.clipboard_data = {"format": int(fmt), "size": sz}
+            rec = {"format": int(fmt), "size": sz}
+            if text_val is not None:
+                rec["text"] = text_val
+            state.clipboard_data = rec
             state.clipboard_writer_tid = tid
             state.clipboard_writer_hwnd = writer_hwnd
         if state.op_delay_s > 0:
@@ -791,6 +1056,8 @@ def install(config: Dict[str, Any]) -> SimOSState:
 
     def GetClipboardData(fmt):
         if state.clipboard_data and state.clipboard_data.get("format") == int(fmt):
+            if int(fmt) == 13:
+                return state.clipboard_data.get("text", "")
             return b""
         return None
 
@@ -852,10 +1119,11 @@ def install(config: Dict[str, Any]) -> SimOSState:
     class _MockProc:
         def __init__(self, inst: SimInstance):
             self.pid = inst.pid
-            self.info = {"pid": inst.pid, "name": "Weixin.exe", "exe": inst.exe}
+            pname = "WeChat.exe" if inst.client_type == "3x" else "Weixin.exe"
+            self.info = {"pid": inst.pid, "name": pname, "exe": inst.exe}
 
         def name(self):
-            return "Weixin.exe"
+            return self.info["name"]
 
         def exe(self):
             return self.info["exe"]

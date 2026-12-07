@@ -21,11 +21,15 @@ import random
 import threading
 from typing import Any, Dict, List, Optional
 
+import settings as _settings
+
 WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 DEFAULT_START_AT = "20:00"        # 方案：固定晚 8 点
 DEFAULT_HOOK_DELAY_MIN = 30.0     # 方案：文案发出 30 分钟后补钩子
 DEFAULT_WEEKLY_CAP = 0            # 每群每周投放上限；0 = 不限
+DEFAULT_INTERVAL_MIN = _settings.DEFAULT_INTERVAL_MIN  # 180 秒
+DEFAULT_INTERVAL_MAX = _settings.DEFAULT_INTERVAL_MAX  # 300 秒
 
 STATE_FILE = "schedule_state.json"
 
@@ -114,8 +118,8 @@ def build_events(targets: List[str],
                  campaign,
                  day: Optional[_dt.date] = None,
                  start_at: Optional[str] = DEFAULT_START_AT,
-                 interval_min: float = 4.0,
-                 interval_max: float = 6.0,
+                 interval_min: int = DEFAULT_INTERVAL_MIN,
+                 interval_max: int = DEFAULT_INTERVAL_MAX,
                  hook_delay_min: float = DEFAULT_HOOK_DELAY_MIN,
                  hook_days: Optional[List[str]] = None,
                  media_by_target: Optional[Dict[str, List[str]]] = None,
@@ -128,7 +132,7 @@ def build_events(targets: List[str],
 
     每个目标产生两类事件：
       * ``main`` —— 主文案（= 当日引导语 + 原文案），起点是 ``start_at``，
-        各目标之间按 ``interval_min..interval_max`` 随机错开；
+        各目标之间按 ``interval_min..interval_max``（整数秒）随机错开；
       * ``hook`` —— 资料钩子，时间 = 该目标主文案 + ``hook_delay_min`` 分钟，
         且**仅当当天在 hook_days 里**才生成。
 
@@ -138,6 +142,13 @@ def build_events(targets: List[str],
 
     返回的事件都带绝对时间 ``at``（datetime），调用方按序执行即可。
     """
+    ok_iv, i_min, i_max, err_iv = _settings.validate_interval_bounds(
+        interval_min, interval_max
+    )
+    if not ok_iv:
+        raise ValueError(err_iv)
+    assert i_min is not None and i_max is not None
+
     day = day or (now or _dt.datetime.now()).date()
     now = now or _dt.datetime.now()
     media_by_target = media_by_target or {}
@@ -185,7 +196,7 @@ def build_events(targets: List[str],
                 "media_path": "",
             }))
         cursor = cursor + _dt.timedelta(
-            seconds=rnd.uniform(interval_min, interval_max) * 60.0)
+            seconds=int(rnd.randint(i_min, i_max)))
 
     events.sort(key=lambda e: e["at"])
     return events

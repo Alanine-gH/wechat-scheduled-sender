@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
@@ -705,5 +706,389 @@ describe('onSelectionChange callback & dual-WeChat UI DOM anchors', () => {
     ctrl.clearAll();
     selAllBtn.dispatchEvent({ type: 'click', target: selAllBtn });
     assert.deepEqual(Array.from(selected.keys()), ['friend::wxid_f1', 'friend::wxid_f3']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 测试组 7：R2 整数秒间隔 UI、common.js、启动水合与预览渲染
+// ---------------------------------------------------------------------------
+function extractInlineIndexScript(html) {
+  const marker = '<script src="msel.js"></script>';
+  const idx = html.indexOf(marker);
+  assert.notEqual(idx, -1, 'expected msel.js script tag in index.html');
+  const rest = html.slice(idx + marker.length);
+  const m = rest.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m, 'expected inline main <script> in index.html');
+  return m[1];
+}
+
+function createIndexVmHarness(fetchHandler) {
+  const html = fs.readFileSync(path.join(ROOT, 'frontend', 'index.html'), 'utf8');
+  const commonJs = fs.readFileSync(path.join(ROOT, 'frontend', 'common.js'), 'utf8');
+  const mselJs = fs.readFileSync(path.join(ROOT, 'frontend', 'msel.js'), 'utf8');
+  const inlineJs = extractInlineIndexScript(html);
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const el = makeElement('div', id);
+      el.querySelectorAll = () => [];
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+
+  // Pre-seed key form controls with HTML default values
+  const iMin = getEl('iMin');
+  iMin.tagName = 'INPUT';
+  iMin.type = 'number';
+  iMin.value = '180';
+
+  const iMax = getEl('iMax');
+  iMax.tagName = 'INPUT';
+  iMax.type = 'number';
+  iMax.value = '300';
+
+  const rounds = getEl('rounds');
+  rounds.value = '1';
+  const perRound = getEl('perRound');
+  perRound.value = '0';
+  const startAt = getEl('startAt');
+  startAt.value = '20:00';
+  const hookDelay = getEl('hookDelay');
+  hookDelay.value = '30';
+  const weeklyCap = getEl('weeklyCap');
+  weeklyCap.value = '0';
+  const useCampaign = getEl('useCampaign');
+  useCampaign.checked = false;
+  const accountSel = getEl('accountSel');
+  accountSel.value = 'wxid_acc_1';
+  const mediaFirst = getEl('mediaFirst');
+  mediaFirst.value = '0';
+  const mediaAssign = getEl('mediaAssign');
+  mediaAssign.value = 'round_robin';
+
+  const docTarget = makeEventTarget();
+  const doc = {
+    getElementById: (id) => getEl(id),
+    querySelectorAll: () => [],
+    addEventListener: docTarget.addEventListener.bind(docTarget),
+    removeEventListener: docTarget.removeEventListener.bind(docTarget),
+    createElement: (tag) => makeElement(tag),
+    body: makeElement('body', 'body'),
+    dispatchEvent(evt) {
+      docTarget.dispatchEvent(evt, 'capture');
+      if (!evt._stopped) docTarget.dispatchEvent(evt, 'bubble');
+    }
+  };
+
+  const winTarget = makeEventTarget();
+  const storage = new Map([['wcs_eula_v1', '1']]);
+  const apiCalls = [];
+  const openCalls = [];
+
+  const sandbox = {
+    window: null,
+    open: (url, target) => {
+      openCalls.push({ url, target });
+      return {};
+    },
+    document: doc,
+    console: { log() {}, warn() {}, error() {} },
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+    navigator: {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    Map,
+    Set,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    Date,
+    Math,
+    RegExp,
+    Error,
+    Promise,
+    URL: { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} },
+    encodeURIComponent,
+    decodeURIComponent,
+    addEventListener: winTarget.addEventListener.bind(winTarget),
+    removeEventListener: winTarget.removeEventListener.bind(winTarget),
+    fetch: async (url, opts = {}) => {
+      apiCalls.push({ url: String(url), method: (opts && opts.method) || 'GET', body: opts && opts.body });
+      const res = await fetchHandler(String(url), opts);
+      const status = (res && res.status) || 200;
+      const body = (res && res.body !== undefined) ? res.body : {};
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => body,
+      };
+    },
+  };
+  sandbox.window = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(commonJs, ctx, { filename: 'frontend/common.js' });
+  vm.runInContext(mselJs, ctx, { filename: 'frontend/msel.js' });
+  vm.runInContext(inlineJs, ctx, { filename: 'frontend/index.html' });
+  const stateRef = vm.runInContext('state', ctx);
+
+  return { ctx, state: stateRef, getEl, apiCalls, openCalls };
+}
+
+async function flushMicrotasks(rounds = 24) {
+  for (let i = 0; i < rounds; i++) {
+    await Promise.resolve();
+  }
+  await new Promise(r => setTimeout(r, 0));
+}
+
+describe('R2 integer-second UI, common.js settingsField, hydration & preview', () => {
+  it('renders integer-second labels, bounds, defaults, and seconds preview templates in index.html', () => {
+    const html = fs.readFileSync(path.join(ROOT, 'frontend', 'index.html'), 'utf8');
+
+    assert.match(html, /<label[^>]*for="iMin"[^>]*>最小间隔\(秒\)<\/label>/);
+    assert.match(html, /<label[^>]*for="iMax"[^>]*>最大间隔\(秒\)<\/label>/);
+
+    const iMinTag = html.match(/<input[^>]*id="iMin"[^>]*>/);
+    const iMaxTag = html.match(/<input[^>]*id="iMax"[^>]*>/);
+    assert.ok(iMinTag, 'missing #iMin input');
+    assert.ok(iMaxTag, 'missing #iMax input');
+
+    for (const [name, tag, defVal] of [['iMin', iMinTag[0], '180'], ['iMax', iMaxTag[0], '300']]) {
+      assert.match(tag, /type="number"/, `${name} must be type="number"`);
+      assert.match(tag, /step="1"/, `${name} must have step="1"`);
+      assert.match(tag, /min="1"/, `${name} must have min="1"`);
+      assert.match(tag, /max="36000"/, `${name} must have max="36000"`);
+      assert.match(tag, /inputmode="numeric"/, `${name} must have inputmode="numeric"`);
+      assert.match(tag, new RegExp(`value="${defVal}"`), `${name} default must be ${defVal}`);
+    }
+
+    // Unrelated minute controls remain untouched
+    assert.match(html, /<label[^>]*for="hookDelay"[^>]*>钩子延迟\(分\)<\/label>/);
+    assert.match(html, /hook_delay_minutes/);
+
+    // Seconds-based plan preview templates
+    assert.ok(html.includes('跨度约 ${p.span_seconds} 秒'));
+    assert.ok(html.includes('约 ${p.estimated_seconds} 秒'));
+    assert.ok(html.includes('${rp.delay_seconds} 秒'));
+    assert.equal(/\bspan_minutes\b/.test(html), false);
+    assert.equal(/\bestimated_minutes\b/.test(html), false);
+    assert.equal(/\bdelay_minutes\b/.test(html), false);
+  });
+
+  it('common.js settingsField sets step="1" and inputmode="numeric" when s.integer or s.step === 1', () => {
+    const commonJs = fs.readFileSync(path.join(ROOT, 'frontend', 'common.js'), 'utf8');
+    const ctx = vm.createContext({
+      window: {},
+      document: { getElementById: () => null, querySelectorAll: () => [] },
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+      clearTimeout,
+      setTimeout,
+    });
+    vm.runInContext(commonJs, ctx, { filename: 'frontend/common.js' });
+
+    const htmlIntFlag = ctx.settingsField({
+      key: 'interval_min', type: 'number', label: '间隔下限（秒）',
+      value: 180, min: 1, max: 36000, integer: true,
+    });
+    assert.match(htmlIntFlag, /step="1"/);
+    assert.match(htmlIntFlag, /inputmode="numeric"/);
+
+    const htmlStepOne = ctx.settingsField({
+      key: 'interval_max', type: 'number', label: '间隔上限（秒）',
+      value: 300, min: 1, max: 36000, step: 1,
+    });
+    assert.match(htmlStepOne, /step="1"/);
+    assert.match(htmlStepOne, /inputmode="numeric"/);
+
+    const htmlFloat = ctx.settingsField({
+      key: 'hook_delay_minutes', type: 'number', label: '钩子延迟',
+      value: 30, min: 0, step: 0.5,
+    });
+    assert.match(htmlFloat, /step="0\.5"/);
+    assert.equal(htmlFloat.includes('inputmode="numeric"'), false);
+  });
+
+  it('hydrates #iMin/#iMax from GET /api/schedule on startup while guarding dirty inputs', async () => {
+    // 1) Clean startup hydration applies server schedule values
+    const h1 = createIndexVmHarness(async (url) => {
+      if (url === '/api/messages') return { body: { text: 'hello\n', mode: 'line', count: 1 } };
+      if (url === '/api/schedule') return { body: { ok: true, interval_min: 15, interval_max: 25, start_at: '20:00', hook_delay_minutes: 30, weekly_cap: 0, hook_days: ['tue'] } };
+      if (url === '/api/accounts') return { body: { accounts: [{ account: 'wxid_acc_1', wxid: 'wxid_acc_1', is_current: true }] } };
+      if (url.startsWith('/api/contacts')) return { body: { groups: [], friends: [], is_current_login: true } };
+      if (url === '/api/wechat') return { body: { found: true, instances: [] } };
+      return { body: {} };
+    });
+    await flushMicrotasks();
+    assert.equal(h1.getEl('iMin').value, '15');
+    assert.equal(h1.getEl('iMax').value, '25');
+    assert.ok(h1.apiCalls.some(c => c.url === '/api/schedule'));
+
+    // 2) Dirty guard: if #iMin was dirtied before schedule response resolves, keep #iMin while hydrating #iMax
+    let resolveSchedule;
+    const schedulePromise = new Promise((r) => { resolveSchedule = r; });
+    const h2 = createIndexVmHarness(async (url) => {
+      if (url === '/api/messages') return { body: { text: 'hello\n', mode: 'line', count: 1 } };
+      if (url === '/api/schedule') return schedulePromise;
+      if (url === '/api/accounts') return { body: { accounts: [{ account: 'wxid_acc_1', wxid: 'wxid_acc_1', is_current: true }] } };
+      if (url.startsWith('/api/contacts')) return { body: { groups: [], friends: [], is_current_login: true } };
+      if (url === '/api/wechat') return { body: { found: true, instances: [] } };
+      return { body: {} };
+    });
+    const iMinEl = h2.getEl('iMin');
+    iMinEl.value = '42';
+    iMinEl.dispatchEvent({ type: 'input', target: iMinEl });
+    resolveSchedule({ body: { ok: true, interval_min: 180, interval_max: 240 } });
+    await flushMicrotasks();
+    assert.equal(h2.getEl('iMin').value, '42');
+    assert.equal(h2.getEl('iMax').value, '240');
+  });
+
+  it('rejects decimals/out-of-range/inverted intervals across genPlan, start, and startDual, clearing state.plan', async () => {
+    const h = createIndexVmHarness(async (url) => {
+      if (url === '/api/messages') return { body: { text: 'msg1\n', mode: 'line', count: 1 } };
+      if (url === '/api/schedule') return { body: { ok: true, interval_min: 10, interval_max: 20 } };
+      if (url === '/api/accounts') return { body: { accounts: [{ account: 'wxid_acc_1', wxid: 'wxid_acc_1', is_current: true }] } };
+      if (url === '/api/contacts/validate') return { body: { ok: true, valid: [{ name: '测试群', username: 'g1@chatroom', kind: 'group' }], invalid: [] } };
+      if (url.startsWith('/api/contacts?')) return { body: { groups: [{ kind: 'group', username: 'g1@chatroom', name: '测试群', findable: true }], friends: [], is_current_login: true } };
+      if (url === '/api/wechat') return { body: { found: true, instances: [] } };
+      if (url === '/api/plan') {
+        return {
+          body: {
+            plan: {
+              mode: 'normal', total_messages: 1, target_count: 1, estimated_seconds: 12,
+              seed_date: '2026-12-07',
+              round_plans: [{ index: 1, delay_seconds: 12, count: 1, messages: ['msg1'] }],
+              assignments: [{ index: 1, pairs: [{ target: '测试群', username: 'g1@chatroom', text: 'msg1', delay_seconds: 12 }] }],
+            }
+          }
+        };
+      }
+      return { body: { ok: true } };
+    });
+    await flushMicrotasks();
+
+    h.state.selected.set('group::g1@chatroom', { kind: 'group', username: 'g1@chatroom', name: '测试群', findable: true });
+
+    const invalidCases = [
+      ['3.5', '10'],
+      ['5.0', '10'],
+      ['0', '10'],
+      ['10', '36001'],
+      ['20', '10'],
+      ['abc', '10'],
+    ];
+
+    for (const [vMin, vMax] of invalidCases) {
+      const beforePlanCalls = h.apiCalls.filter(c => c.url === '/api/plan' || c.url === '/api/start').length;
+      h.state.plan = { stale: true };
+      h.getEl('iMin').value = vMin;
+      h.getEl('iMax').value = vMax;
+
+      const gp = await h.ctx.genPlan();
+      assert.equal(gp, null, `genPlan must return null for (${vMin}, ${vMax})`);
+      assert.equal(h.state.plan, null, `genPlan must set state.plan = null for (${vMin}, ${vMax})`);
+
+      h.state.plan = { stale: true };
+      await h.ctx.start();
+      assert.equal(h.state.plan, null, `start() must clear state.plan on invalid (${vMin}, ${vMax})`);
+
+      h.state.plan = { stale: true };
+      await h.ctx.startDual();
+      assert.equal(h.state.plan, null, `startDual() must clear state.plan on invalid (${vMin}, ${vMax})`);
+
+      const afterPlanCalls = h.apiCalls.filter(c => c.url === '/api/plan' || c.url === '/api/start').length;
+      assert.equal(afterPlanCalls, beforePlanCalls, `No /api/plan or /api/start call allowed for (${vMin}, ${vMax})`);
+    }
+
+    // Valid integer seconds render seconds-based #planSum and #planPreview
+    h.getEl('iMin').value = '10';
+    h.getEl('iMax').value = '20';
+    await h.ctx.genPlan();
+    assert.ok(
+      h.state.plan,
+      `valid integer seconds must populate state.plan (toast=${h.getEl('toast').textContent}, calls=${JSON.stringify(h.apiCalls.map(c => c.url))})`
+    );
+    assert.match(h.getEl('planSum').textContent, /约 12 秒/);
+    assert.equal(h.getEl('planSum').textContent.includes('分钟'), false);
+    assert.match(h.getEl('planPreview').innerHTML, /12 秒/);
+    assert.equal(h.getEl('planPreview').innerHTML.includes('分</td>'), false);
+  });
+
+  it('renders campaign mode #planSum using span_seconds', async () => {
+    const h = createIndexVmHarness(async (url) => {
+      if (url === '/api/messages') return { body: { text: 'msg1\n', mode: 'line', count: 1 } };
+      if (url === '/api/schedule') return { body: { ok: true, interval_min: 10, interval_max: 20 } };
+      if (url === '/api/accounts') return { body: { accounts: [{ account: 'wxid_acc_1', wxid: 'wxid_acc_1', is_current: true }] } };
+      if (url === '/api/contacts/validate') return { body: { ok: true, valid: [{ name: '测试群', username: 'g1@chatroom', kind: 'group' }], invalid: [] } };
+      if (url.startsWith('/api/contacts?')) return { body: { groups: [{ kind: 'group', username: 'g1@chatroom', name: '测试群', findable: true }], friends: [], is_current_login: true } };
+      if (url === '/api/wechat') return { body: { found: true, instances: [] } };
+      if (url === '/api/plan') {
+        return {
+          body: {
+            plan: {
+              mode: 'campaign',
+              total_messages: 2,
+              main_count: 1,
+              hook_count: 1,
+              target_count: 1,
+              span_seconds: 1800,
+              weekday_cn: '周一',
+              events: [{ at: '2026-12-07 20:00:00', kind: 'main', target: '测试群', text: 'hi' }],
+            }
+          }
+        };
+      }
+      return { body: { ok: true } };
+    });
+    await flushMicrotasks();
+
+    h.state.selected.set('group::g1@chatroom', { kind: 'group', username: 'g1@chatroom', name: '测试群', findable: true });
+    h.getEl('useCampaign').checked = true;
+    h.getEl('iMin').value = '10';
+    h.getEl('iMax').value = '20';
+    await h.ctx.genPlan();
+
+    assert.match(h.getEl('planSum').textContent, /跨度约 1800 秒/);
+    assert.equal(h.getEl('planSum').textContent.includes('分钟'), false);
+  });
+
+  it('includes 3.x / 4.x subtitle and wires #openManualBtn / openManualPage() for browser and Electron modes', async () => {
+    const html = fs.readFileSync(path.join(ROOT, 'frontend', 'index.html'), 'utf8');
+    assert.ok(html.includes('驱动微信 3.x / 4.x'), 'subtitle must mention 3.x / 4.x');
+    assert.ok(html.includes('id="openManualBtn"'), 'missing header #openManualBtn');
+    assert.ok(html.includes('id="openManualSec7Btn"'), 'missing Section 7 #openManualSec7Btn');
+    assert.ok(html.includes('id="openManualLogBtn"'), 'missing logs #openManualLogBtn');
+    assert.ok(html.includes('openManualPage'), 'missing openManualPage() helper');
+
+    const h = createIndexVmHarness(async () => ({ body: {} }));
+    await flushMicrotasks();
+
+    // Browser mode: clicking #openManualBtn opens help.html in a new tab
+    const hdrBtn = h.getEl('openManualBtn');
+    hdrBtn.dispatchEvent({ type: 'click', target: hdrBtn });
+    await flushMicrotasks(4);
+    assert.deepEqual(h.openCalls, [{ url: 'help.html', target: '_blank' }]);
+
+    // Electron mode: __WCS__.openManual() takes precedence over window.open
+    let electronCalls = 0;
+    h.ctx.__WCS__ = {
+      openManual: async () => { electronCalls += 1; }
+    };
+    const sec7Btn = h.getEl('openManualSec7Btn');
+    sec7Btn.dispatchEvent({ type: 'click', target: sec7Btn });
+    await flushMicrotasks(4);
+    assert.equal(electronCalls, 1);
+    assert.equal(h.openCalls.length, 1);
   });
 });

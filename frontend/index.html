@@ -194,10 +194,11 @@
   <header class="rise">
     <div>
       <h1>微信定时群发控制台</h1>
-      <p class="sub">UIA 语义控件驱动微信 4.x · 每次发送自动截图存档 · 支持群聊/私聊分类与双开并行</p>
+      <p class="sub">UIA 语义控件驱动微信 3.x / 4.x · 每次发送自动截图存档 · 支持群聊/私聊分类与双开并行</p>
       <p class="sub" id="dataRootLine" style="margin-top:3px"></p>
     </div>
     <div class="row">
+      <button class="btn" id="openManualBtn" type="button">使用手册</button>
       <label class="dev-switch" id="devSwitchLbl" title="开启后显示脱敏的后端堆栈、接口耗时与报错，不含任何账号/联系人/消息正文">
         <input type="checkbox" id="devModeChk">
         <span>开发者模式</span>
@@ -388,12 +389,12 @@
           <input type="number" id="perRound" value="0" min="0" max="200">
         </div>
         <div style="flex:1;min-width:90px">
-          <label style="margin-top:0" for="iMin">最小间隔(分)</label>
-          <input type="number" id="iMin" value="4" step="0.5" min="0.1">
+          <label style="margin-top:0" for="iMin">最小间隔(秒)</label>
+          <input type="number" id="iMin" value="180" step="1" min="1" max="36000" inputmode="numeric">
         </div>
         <div style="flex:1;min-width:90px">
-          <label style="margin-top:0" for="iMax">最大间隔(分)</label>
-          <input type="number" id="iMax" value="6" step="0.5" min="0.1">
+          <label style="margin-top:0" for="iMax">最大间隔(秒)</label>
+          <input type="number" id="iMax" value="300" step="1" min="1" max="36000" inputmode="numeric">
         </div>
       </div>
       <div class="row" style="margin-top:10px">
@@ -454,9 +455,12 @@
       <div class="row" style="justify-content:space-between;align-items:center">
         <div>
           <h2 style="margin:0">运行日志</h2>
-          <p class="hint" id="shotHint" style="margin:2px 0 0">截图保存在 shots/&lt;日期&gt;/ 目录下；遇到问题请点右侧「下载排查日志」，把压缩包发给开发者（内含微信版本号与运行日志）</p>
+          <p class="hint" id="shotHint" style="margin:2px 0 0">截图保存在 shots/&lt;日期&gt;/ 目录下；遇到问题请先查看「使用手册」或点右侧「下载排查日志」，把压缩包发给开发者（内含微信版本号与运行日志）</p>
         </div>
-        <button class="btn" id="downloadLogs" type="button">下载排查日志</button>
+        <div class="row" style="gap:8px">
+          <button class="btn" id="openManualLogBtn" type="button">使用手册</button>
+          <button class="btn" id="downloadLogs" type="button">下载排查日志</button>
+        </div>
       </div>
       <div class="log-bar" id="logFilterBar" style="display:none"></div>
       <div class="logs" id="logs"><div class="l"><span class="t">等待开始…</span></div></div>
@@ -607,6 +611,7 @@
       <div class="fold-body">
         <div class="row" style="margin:10px 0">
           <button class="btn primary" id="openSettings" type="button">打开设置页</button>
+          <button class="btn" id="openManualSec7Btn" type="button">使用手册</button>
           <button class="btn" id="cleanupNow" type="button">清理截图与日志</button>
           <label class="chk" style="margin:0 0 0 8px">
             <input type="checkbox" id="autostartChk">
@@ -1120,6 +1125,15 @@ function setMediaSource(src){
 // WEEKDAYS 来自 common.js
 let scheduleCfg = { hook_days: ['tue','thu','sat'], start_at: '20:00',
                     hook_delay_minutes: 30, weekly_cap: 0 };
+const intervalDirty = { min: false, max: false };
+if($('iMin')){
+  $('iMin').addEventListener('input', ()=>{ intervalDirty.min = true; });
+  $('iMin').addEventListener('change', ()=>{ intervalDirty.min = true; });
+}
+if($('iMax')){
+  $('iMax').addEventListener('input', ()=>{ intervalDirty.max = true; });
+  $('iMax').addEventListener('change', ()=>{ intervalDirty.max = true; });
+}
 
 function renderHookDays(){
   const box = $('hookDays');
@@ -1136,7 +1150,16 @@ function applySchedule(c){
   if(c.start_at) $('startAt').value = c.start_at;
   if(c.hook_delay_minutes != null) $('hookDelay').value = c.hook_delay_minutes;
   if(c.weekly_cap != null) $('weeklyCap').value = c.weekly_cap;
+  if(c.interval_min != null && !intervalDirty.min && $('iMin')) $('iMin').value = String(c.interval_min);
+  if(c.interval_max != null && !intervalDirty.max && $('iMax')) $('iMax').value = String(c.interval_max);
   renderHookDays();
+}
+
+async function hydrateScheduleOnStartup(){
+  try{
+    const c = await api('/api/schedule');
+    applySchedule(c);
+  }catch(_){}
 }
 
 async function loadSchedule(){
@@ -1314,6 +1337,17 @@ async function openSettingsPage(){
       'width=980,height=900,menubar=no,toolbar=no');
     if(!w) toast('弹窗被拦了，请允许本站打开弹窗');
   }catch(e){ toast('打开设置页失败：' + e.message); }
+}
+
+async function openManualPage(){
+  try{
+    if(window.__WCS__ && typeof window.__WCS__.openManual === 'function'){
+      await window.__WCS__.openManual();
+      return;
+    }
+    const w = window.open('help.html', '_blank');
+    if(!w) toast('弹窗被拦了，请允许本站打开弹窗');
+  }catch(e){ toast('打开使用手册失败：' + e.message); }
 }
 
 /* ---------- 检查更新 ---------- */
@@ -2122,11 +2156,34 @@ function testNotification(){
 }
 
 /* ---------- 生成计划 ---------- */
+const INTERVAL_MIN_BOUND = 1;
+const INTERVAL_MAX_BOUND = 36000;
+
+function validateIntervalInputs(){
+  const rawMin = ($('iMin') ? String($('iMin').value ?? '') : '').trim();
+  const rawMax = ($('iMax') ? String($('iMax').value ?? '') : '').trim();
+  if(!/^\d+$/.test(rawMin) || !/^\d+$/.test(rawMax)){
+    return { ok: false, error: '消息间隔必须为整数秒（1~36000，不支持小数）' };
+  }
+  const minVal = Number(rawMin);
+  const maxVal = Number(rawMax);
+  if(!Number.isSafeInteger(minVal) || !Number.isSafeInteger(maxVal)
+     || minVal < INTERVAL_MIN_BOUND || minVal > INTERVAL_MAX_BOUND
+     || maxVal < INTERVAL_MIN_BOUND || maxVal > INTERVAL_MAX_BOUND){
+    return { ok: false, error: `消息间隔需在 ${INTERVAL_MIN_BOUND}~${INTERVAL_MAX_BOUND} 秒之间` };
+  }
+  if(minVal > maxVal){
+    return { ok: false, error: '最小间隔(秒) 不能大于 最大间隔(秒)' };
+  }
+  return { ok: true, min: minVal, max: maxVal };
+}
+
 function buildPlanPayload(account, targets){
   const body = {
     targets: targets,
     rounds: +$('rounds').value, per_round: +$('perRound').value,
-    interval_min: +$('iMin').value, interval_max: +$('iMax').value,
+    interval_min: parseInt(String($('iMin').value).trim(), 10),
+    interval_max: parseInt(String($('iMax').value).trim(), 10),
     account: account,
     media: mediaSpec()
   };
@@ -2168,6 +2225,12 @@ function finalizePlanTargets(plan, tlist){
 
 async function genPlan(opts){
   const silent = !!(opts && opts.silent);   // start() 里重建时不要弹「计划已生成」
+  const iv = validateIntervalInputs();
+  if(!iv.ok){
+    state.plan = null;
+    toast(iv.error);
+    return null;
+  }
   const account = $('accountSel').value;
   let targets = [];
   try{
@@ -2216,7 +2279,7 @@ async function genPlan(opts){
       $('planSum').textContent = `${p.total_messages} 个事件`
         + `（主文案 ${p.main_count} + 钩子 ${p.hook_count}）· 覆盖 ${p.target_count} 个目标`
         + ` · 起点 ${(p.events[0]||{}).at ? p.events[0].at.slice(11,16) : '—'}`
-        + ` · 跨度约 ${p.span_minutes} 分钟 · ${p.weekday_cn}`;
+        + ` · 跨度约 ${p.span_seconds} 秒 · ${p.weekday_cn}`;
       if(p.blocked_reason){
         $('planPreview').style.display='block';
         $('planPreview').innerHTML = `<div class="note" style="display:block">${escapeHtml(p.blocked_reason)}</div>`;
@@ -2247,10 +2310,10 @@ async function genPlan(opts){
 
     const perTgt = p.target_count ? (p.total_messages / p.target_count) : 0;
     $('planSum').textContent = `${p.total_messages} 条 · 覆盖 ${p.target_count} 个目标`
-      + `（平均每个 ${perTgt.toFixed(2)} 条）· 约 ${p.estimated_minutes} 分钟 · 种子 ${p.seed_date}`;
+      + `（平均每个 ${perTgt.toFixed(2)} 条）· 约 ${p.estimated_seconds} 秒 · 种子 ${p.seed_date}`;
     const rows = (p.round_plans||[]).map(rp=>{
       const t = (rp.messages||[]).slice(0,3).map(m=>escapeHtml((m||'').split('\n')[0])).join(' / ');
-      return `<tr><td>第 ${rp.index} 轮</td><td>${rp.delay_minutes} 分</td>
+      return `<tr><td>第 ${rp.index} 轮</td><td>${rp.delay_seconds} 秒</td>
         <td>${rp.count} 条</td><td class="txt">${t}${rp.count>3?' …':''}</td></tr>`;
     }).join('');
     let warn = '';
@@ -2296,6 +2359,12 @@ function syncRunButtons(){
 }
 
 async function start(){
+  const iv = validateIntervalInputs();
+  if(!iv.ok){
+    state.plan = null;
+    toast(iv.error);
+    return;
+  }
   // 开始前**必须用当前内容重建计划**。
   // state.plan 可能是几分钟前点的预览 —— 甚至是消息池还空着的时候点的，
   // 那时后端会给每个 pair 补空 text（「只发素材」模式）。之后再补文字、点保存，
@@ -2340,6 +2409,12 @@ async function start(){
 }
 
 async function startDual(){
+  const iv = validateIntervalInputs();
+  if(!iv.ok){
+    state.plan = null;
+    toast(iv.error);
+    return;
+  }
   const curAcct = $('accountSel') ? $('accountSel').value : '';
   if(curAcct) saveAccountState(curAcct);
   if(!state.instances.length){
@@ -2831,6 +2906,9 @@ $('cleanupNow').addEventListener('click', cleanupNow);
 $('runDoctor').addEventListener('click', runDoctor);
 
 $('openSettings').addEventListener('click', openSettingsPage);
+if($('openManualBtn')) $('openManualBtn').addEventListener('click', openManualPage);
+if($('openManualSec7Btn')) $('openManualSec7Btn').addEventListener('click', openManualPage);
+if($('openManualLogBtn')) $('openManualLogBtn').addEventListener('click', openManualPage);
 $('checkUpdate').addEventListener('click', ()=>checkUpdateNow(true));
 $('updDownload').addEventListener('click', downloadUpdate);
 $('shotChk').addEventListener('change', toggleShot);
@@ -3099,7 +3177,7 @@ async function loadPaths(){
 }
 (async ()=>{
   try{
-    await loadMessages();
+    await Promise.all([loadMessages(), hydrateScheduleOnStartup()]);
     await loadAccounts();
     await checkWechat();
     loadPaths();

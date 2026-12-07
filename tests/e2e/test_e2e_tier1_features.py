@@ -291,14 +291,15 @@ class TestTier1F2Findability(unittest.TestCase):
                     "account": acc_a,
                     "targets": ["可查群", "隐藏会话群"],
                     "filter_invalid": True,
-                    "interval_min": 0.01,
-                    "interval_max": 0.01,
+                    "interval_min": 1,
+                    "interval_max": 1,
                 },
             )
             self.assertEqual(code, 200)
             self.assertTrue(good_plan.get("ok"))
             self.assertTrue(good_plan.get("filtered_out"))
             self.assertEqual(good_plan["plan"]["targets"], ["可查群"])
+            self.assertIsInstance(good_plan["plan"]["estimated_seconds"], int)
 
             # /api/start rejects forged plan containing unfindable target
             forged_plan = {

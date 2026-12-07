@@ -67,9 +67,12 @@ function settingsField(s){
     ctl = `<label class="chk"><input type="checkbox" id="${id}" data-key="${s.key}"
       data-type="bool" ${s.value ? 'checked' : ''}><span>启用</span></label>`;
   }else if(s.type === 'number'){
+    const isInt = Boolean(s.integer || s.step === 1);
+    const stepAttr = isInt ? '1' : (s.step ?? 'any');
+    const inputModeAttr = isInt ? ' inputmode="numeric"' : '';
     ctl = `<input type="number" id="${id}" data-key="${s.key}" data-type="number"
       value="${s.value}" min="${s.min ?? ''}" max="${s.max ?? ''}"
-      step="${s.step ?? 'any'}" style="width:130px">`;
+      step="${stepAttr}"${inputModeAttr} style="width:130px">`;
   }else if(s.type === 'time'){
     ctl = `<input type="time" id="${id}" data-key="${s.key}" data-type="time"
       value="${s.value}" style="width:130px">`;

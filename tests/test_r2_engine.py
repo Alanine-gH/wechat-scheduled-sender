@@ -165,28 +165,126 @@ class _SimSessionList(_SimCtrl):
         ]
 
 
+class _SimSearchValuePattern:
+    def __init__(self, win: "_SimWin", mon: _CriticalMonitor):
+        self._win = win
+        self._mon = mon
+
+    @property
+    def Value(self):
+        return self._win.search_query
+
+    def SetValue(self, val: str):
+        with self._mon.section("uia_input", 0.01):
+            self._win.search_query = str(val or "")
+            self._win.search_open = bool(self._win.search_query)
+
+
+class _SimSearchBox(_SimCtrl):
+    def __init__(self, win: "_SimWin", mon: _CriticalMonitor):
+        cls = "Edit" if win.client_type == "3x" else "mmui::XValidatorTextEdit"
+        super().__init__(win, mon, aid="search_input", name="搜索", cls=cls)
+        self.ControlTypeName = "EditControl"
+        self.BoundingRectangle = types.SimpleNamespace(left=60, top=20, right=240, bottom=48)
+
+    def Exists(self, _t=0.2):
+        return self._win.client_type == "3x" or self._win.gate_active
+
+    def Click(self):
+        with self._mon.section("uia_input", 0.01):
+            self._win.state["focused"] = self._win.hwnd
+            self._win.search_focused = True
+
+    def GetValuePattern(self):
+        return _SimSearchValuePattern(self._win, self._mon)
+
+
+class _SimSearchItem(_SimCtrl):
+    def __init__(self, win: "_SimWin", mon: _CriticalMonitor, username: str, name: str):
+        super().__init__(win, mon, aid=f"search_item_{username}", name=name, cls="mmui::SearchItemCell")
+        self.username = username
+
+    def Click(self):
+        with self._mon.section("uia_input", 0.01):
+            self._win.current_chat_name = self.Name
+            self._win.current_chat_username = self.username
+            self._win.search_open = False
+            self._win.search_focused = False
+            self._win.search_query = ""
+            self._win.open_clicks.append((self._win.hwnd, self.username))
+
+
+class _SimSearchNetworkItem(_SimCtrl):
+    def __init__(self, win: "_SimWin", mon: _CriticalMonitor):
+        super().__init__(win, mon, aid="search_network_item", name=f"搜索网络结果 {win.search_query}")
+
+    def Click(self):
+        with self._mon.section("uia_input", 0.01):
+            self._win.current_chat_name = "搜一搜"
+            self._win.current_chat_username = ""
+
+
+class _SimSearchList(_SimCtrl):
+    def Exists(self, _t=0.2):
+        ready = self._win.client_type == "3x" or self._win.gate_active
+        return ready and self._win.search_open and bool(self._win.search_query)
+
+    def GetChildren(self):
+        if not self.Exists():
+            return []
+        q = (self._win.search_query or "").strip()
+        items = [
+            _SimSearchItem(self._win, self._mon, u, n)
+            for u, n in self._win.sessions
+            if not q or q in n
+        ]
+        items.append(_SimSearchNetworkItem(self._win, self._mon))
+        return items
+
+
 class _SimChatInputView(_SimCtrl):
     def ButtonControl(self, **_kw):
         return _SimSendBtn(self._win, self._mon, name="发送", cls="mmui::XOutlineButton")
 
 
 class _SimInputField(_SimCtrl):
+    def __init__(self, win: "_SimWin", mon: _CriticalMonitor):
+        cls = "Edit" if win.client_type == "3x" else "mmui::ChatInputField"
+        super().__init__(win, mon, cls=cls)
+        self.ControlTypeName = "EditControl"
+        self.BoundingRectangle = types.SimpleNamespace(left=320, top=460, right=780, bottom=580)
+
     @property
     def Name(self):
+        if self._win.client_type == "3x":
+            return self._win.current_chat_name or "输入"
         return self._win.current_chat_name
 
 
 class _SimRoot(_SimCtrl):
     def GetChildren(self):
+        if self._win.client_type == "3x":
+            return [
+                _SimSearchBox(self._win, self._mon),
+                _SimSearchList(self._win, self._mon, aid="search_list"),
+                _SimInputField(self._win, self._mon),
+                _SimSendBtn(self._win, self._mon, name="发送(S)", cls="Button"),
+            ]
         if not self._win.gate_active:
             return []
         return [
             _SimCtrl(self._win, self._mon, aid="MainView", cls="mmui::MainView"),
+            _SimSearchBox(self._win, self._mon),
+            _SimSearchList(self._win, self._mon, aid="search_list"),
             _SimCtrl(self._win, self._mon, cls="mmui::ChatInputView"),
             _SimCtrl(self._win, self._mon, cls="mmui::ChatInputField"),
         ]
 
     def GroupControl(self, AutomationId="", ClassName="", **_kw):
+        if self._win.client_type == "3x":
+            null = _SimCtrl(self._win, self._mon)
+            null.Exists = lambda _t=0.2: False
+            return null
         if AutomationId == "MainView":
             return _SimCtrl(self._win, self._mon, aid="MainView", cls="mmui::MainView")
         if ClassName == "mmui::ChatInputView":
@@ -195,16 +293,31 @@ class _SimRoot(_SimCtrl):
         null.Exists = lambda _t=0.2: False
         return null
 
-    def ListControl(self, AutomationId="", **_kw):
+    def ListControl(self, AutomationId="", Name="", **_kw):
+        if AutomationId == "search_list" or (self._win.client_type == "3x" and Name in ("搜索结果", "Search Results")):
+            return _SimSearchList(self._win, self._mon, aid="search_list")
         if AutomationId == "session_list":
             return _SimSessionList(self._win, self._mon, aid="session_list")
         null = _SimCtrl(self._win, self._mon)
         null.Exists = lambda _t=0.2: False
         return null
 
-    def EditControl(self, ClassName="", **_kw):
-        if ClassName == "mmui::ChatInputField":
-            return _SimInputField(self._win, self._mon, cls="mmui::ChatInputField")
+    def EditControl(self, AutomationId="", ClassName="", Name="", **_kw):
+        if (
+            AutomationId in ("search_input", "search_field", "search_edit")
+            or ClassName == "mmui::XValidatorTextEdit"
+            or Name in ("搜索", "Search")
+        ):
+            return _SimSearchBox(self._win, self._mon)
+        if ClassName == "mmui::ChatInputField" or (self._win.client_type == "3x" and Name in ("输入", "Input")):
+            return _SimInputField(self._win, self._mon)
+        null = _SimCtrl(self._win, self._mon)
+        null.Exists = lambda _t=0.2: False
+        return null
+
+    def ButtonControl(self, Name="", **_kw):
+        if self._win.client_type == "3x" and Name in ("发送(S)", "发送"):
+            return _SimSendBtn(self._win, self._mon, name=Name, cls="Button")
         null = _SimCtrl(self._win, self._mon)
         null.Exists = lambda _t=0.2: False
         return null
@@ -212,7 +325,7 @@ class _SimRoot(_SimCtrl):
 
 class _SimWin:
     def __init__(self, hwnd: int, pid: int, account: str, sessions: list[tuple[str, str]],
-                 state: dict, mon: _CriticalMonitor, on_commit=None):
+                 state: dict, mon: _CriticalMonitor, on_commit=None, client_type: str = "4x"):
         self.hwnd = hwnd
         self.pid = pid
         self.account = account
@@ -220,9 +333,13 @@ class _SimWin:
         self.state = state
         self.mon = mon
         self.on_commit = on_commit
-        self.gate_active = False
+        self.client_type = client_type
+        self.gate_active = (client_type == "3x")
         self.iconic = False
         self.visible = True
+        self.search_focused = False
+        self.search_query = ""
+        self.search_open = False
         self.current_chat_name = ""
         self.current_chat_username = ""
         self.input_text = ""
@@ -323,6 +440,33 @@ class TestFindWeChatWindows(unittest.TestCase):
             self.assertEqual(restored, [(102, 9)])
             # find_wechat_window 向后兼容返回最大窗 hwnd
             self.assertEqual(sender_mod.find_wechat_window(restore=True), 102)
+
+    def test_find_wechat_windows_supports_3x_and_4x_with_client_type(self):
+        windows_data = {
+            201: ("WeChatMainWndForPC", "微信", (0, 0, 900, 650), False),     # 585000 (3x)
+            202: ("Qt51514QWindowIcon", "Weixin", (0, 0, 800, 600), False),    # 480000 (4x)
+            203: ("Qt51514QWindowIcon", "微信", (0, 0, 400, 400), False),      # same pid as 202 -> deduped
+            204: ("Qt51514QWindowTool", "微信", (0, 0, 950, 950), False),      # excluded tool window
+        }
+        pids = {201: 6001, 202: 6002, 203: 6002, 204: 6002}
+        fake_w32 = types.SimpleNamespace(
+            EnumWindows=lambda cb, extra: [cb(h, extra) for h in windows_data],
+            GetClassName=lambda h: windows_data[h][0],
+            GetWindowText=lambda h: windows_data[h][1],
+            GetWindowRect=lambda h: windows_data[h][2],
+            IsIconic=lambda h: windows_data[h][3],
+            ShowWindow=lambda h, cmd: True,
+        )
+        fake_proc = types.SimpleNamespace(GetWindowThreadProcessId=lambda h: (1, pids.get(h, 0)))
+        with mock.patch.object(sender_mod, "win32gui", fake_w32), \
+                mock.patch.object(sender_mod, "win32process", fake_proc):
+            wins = sender_mod.find_wechat_windows(restore=False)
+        self.assertEqual([w["hwnd"] for w in wins], [201, 202])
+        self.assertEqual(wins[0]["client_type"], "3x")
+        self.assertEqual(wins[1]["client_type"], "4x")
+        self.assertEqual(sender_mod.detect_wechat_client_type("WeChatMainWndForPC"), "3x")
+        self.assertEqual(sender_mod.detect_wechat_client_type("Qt624QWindowIcon"), "4x")
+        self.assertEqual(sender_mod.detect_wechat_client_type("Qt51514QWindowToolSaveBits"), "")
 
 
 # ---------------------------------------------------------------------------
@@ -686,7 +830,9 @@ class TestSendEngineAndClipboardConcurrency(unittest.TestCase):
             GetForegroundWindow=lambda: shared_state["foreground"],
             IsWindowVisible=lambda h: by_hwnd[h].visible,
         )
-        fake_w32con = types.SimpleNamespace(SW_RESTORE=9, SW_SHOW=5, SW_SHOWNORMAL=1, CF_DIB=8, CF_HDROP=15)
+        fake_w32con = types.SimpleNamespace(
+            SW_RESTORE=9, SW_SHOW=5, SW_SHOWNORMAL=1, CF_DIB=8, CF_UNICODETEXT=13, CF_HDROP=15
+        )
 
         def open_cb():
             mon._lock  # 触发 OpenClipboard 进入监控
@@ -1006,6 +1152,120 @@ class TestSendEngineAndClipboardConcurrency(unittest.TestCase):
         self.assertTrue(lock_free_during_ensure_alive["ok"], "send_to() 在 ensure_alive() 退避睡眠期间仍持有 INTERACTION_LOCK")
         self.assertTrue(res["ok"], res)
         self.assertEqual([m["content"] for m in messages_by_acc["acc_a"]["ua_1"]], ["恢复后发送"])
+
+    def test_clipboard_set_text_cf_unicode_13_and_clear_if_owner(self):
+        clip = {"data": None, "empty_calls": 0}
+        fake_cb = types.SimpleNamespace(
+            OpenClipboard=lambda: None,
+            EmptyClipboard=lambda: (
+                clip.__setitem__("data", None),
+                clip.__setitem__("empty_calls", clip["empty_calls"] + 1),
+            ),
+            SetClipboardData=lambda fmt, data: clip.__setitem__("data", (fmt, data)),
+            CloseClipboard=lambda: None,
+        )
+        # 刻意不提供 CF_UNICODETEXT 属性，验证 getattr(..., 13) 兜底
+        fake_w32con = types.SimpleNamespace(CF_DIB=8, CF_HDROP=15)
+        with mock.patch.object(clipboard_mod, "win32clipboard", fake_cb), \
+                mock.patch.object(clipboard_mod, "win32con", fake_w32con):
+            seq1 = clipboard_mod.set_text("测试群")
+            self.assertIsInstance(seq1, int)
+            self.assertEqual(clip["data"], (13, "测试群"))
+
+            seq2 = clipboard_mod.set_text("另一个群")
+            self.assertGreater(seq2, seq1)
+            # 过期 seq1 不能误删 seq2 的剪贴板
+            self.assertFalse(clipboard_mod.clear_if_owner(seq1))
+            self.assertEqual(clip["data"], (13, "另一个群"))
+            # 当前 owner seq2 可以安全清空
+            self.assertTrue(clipboard_mod.clear_if_owner(seq2))
+            self.assertIsNone(clip["data"])
+
+    def test_wechat_3x_full_lifecycle_detection_uia_send_and_missing_db_fallback(self):
+        mon = _CriticalMonitor()
+        shared_state = {"foreground": 301, "focused": 301, "clipboard": None}
+        win3 = _SimWin(301, 8001, "", [("3x_test@chatroom", "测试")], shared_state, mon, client_type="3x")
+
+        fake_w32 = types.SimpleNamespace(
+            IsWindow=lambda h: h == 301,
+            GetClassName=lambda h: "WeChatMainWndForPC" if h == 301 else "",
+            GetWindowRect=lambda h: (100, 100, 1000, 750),
+            IsIconic=lambda h: False,
+            ShowWindow=lambda h, cmd: True,
+            SetForegroundWindow=lambda h: True,
+            BringWindowToTop=lambda h: True,
+            GetForegroundWindow=lambda: 301,
+            IsWindowVisible=lambda h: True,
+        )
+        fake_w32con = types.SimpleNamespace(SW_RESTORE=9, SW_SHOW=5, SW_SHOWNORMAL=1, CF_UNICODETEXT=13)
+        fake_auto = types.SimpleNamespace(
+            ControlFromHandle=lambda h: _SimRoot(win3, mon) if h == 301 else None,
+            SendKeys=lambda k, waitTime=0.05: None,
+        )
+
+        # SendEngine.__new__ 兼容 client_type 属性与 3.x 检测
+        bare3 = sender_mod.SendEngine.__new__(sender_mod.SendEngine)
+        bare3.hwnd = 301
+        with mock.patch.object(sender_mod, "win32gui", fake_w32):
+            self.assertEqual(bare3.client_type, "3x")
+
+        # 3.x _uia_ready / wake_accessibility 无需 mmui::MainView 或 wechatauto.accessibility.wake
+        with mock.patch.object(sender_mod, "win32gui", fake_w32), \
+                mock.patch.object(sender_mod, "win32con", fake_w32con), \
+                mock.patch.object(sender_mod, "auto", fake_auto), \
+                mock.patch.object(sender_mod, "init_com"), \
+                mock.patch.object(sender_mod.time, "sleep"):
+            self.assertTrue(sender_mod.wake_accessibility(301, retries=1))
+            eng3 = sender_mod.SendEngine(hwnd=301, account=None)
+            self.assertEqual(eng3.client_type, "3x")
+            # 无 4.x DB 时，通过原生搜索打开「测试」并通过 header + input_is_empty 完成发送校验
+            with mock.patch.object(eng3, "_get_db", side_effect=FileNotFoundError("no 4x db")):
+                res = eng3.send_to("测试", "来自3x测试消息", username="3x_test@chatroom", verify=True)
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["cleared"])
+            self.assertEqual(win3.sent, [("3x_test@chatroom", "来自3x测试消息", False)])
+
+        # detect_wechat_version 支持 3.x WeChat.exe + [3.9.10.27]\WeChatWin.dll 目录结构
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = os.path.join(tmp, "[3.9.10.27]")
+            os.makedirs(vdir, exist_ok=True)
+            open(os.path.join(vdir, "WeChatWin.dll"), "wb").close()
+            fake_proc = types.SimpleNamespace(
+                info={"name": "WeChat.exe", "exe": os.path.join(tmp, "WeChat.exe")}
+            )
+            fake_psutil = types.SimpleNamespace(process_iter=lambda attrs=None: [fake_proc])
+            with mock.patch.dict(sys.modules, {"psutil": fake_psutil}):
+                self.assertEqual(sender_mod.detect_wechat_version(), "3.9.10.27")
+
+    def test_click_control_zero_arg_click_and_ws_ex_transparent_restore(self):
+        called = []
+
+        class _StrictZeroArgCtrl:
+            BoundingRectangle = types.SimpleNamespace(left=10, top=10, right=110, bottom=50)
+
+            def Click(self):
+                called.append("ok")
+
+        # 确认零参数调用 Click（若传 simulateMove=False 会直接 TypeError）
+        self.assertTrue(sender_mod._click_control(_StrictZeroArgCtrl(), hwnd=0))
+        self.assertEqual(called, ["ok"])
+
+        # 模拟 WS_EX_TRANSPARENT 摘除与 finally 还原
+        events = []
+
+        class _BoomCtrl:
+            BoundingRectangle = types.SimpleNamespace(left=10, top=10, right=110, bottom=50)
+
+            def Click(self):
+                events.append("click_boom")
+                raise RuntimeError("boom")
+
+        with mock.patch.object(sender_mod, "_clear_transparent_chain", return_value=[(9001, 0x00080020)]) as m_clr, \
+                mock.patch.object(sender_mod, "_restore_transparent_chain", side_effect=lambda s: events.append(("restore", s))):
+            ok = sender_mod._click_control(_BoomCtrl(), hwnd=9000)
+        self.assertFalse(ok)
+        m_clr.assert_called_once_with(60, 30, target_hwnd=9000)
+        self.assertEqual(events, ["click_boom", ("restore", [(9001, 0x00080020)])])
 
 
 def _with_fg(mon: _CriticalMonitor, hwnd: int, shared_state: dict) -> bool:

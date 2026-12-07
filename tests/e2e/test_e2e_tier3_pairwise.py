@@ -121,8 +121,8 @@ class TestTier3Pairwise(unittest.TestCase):
 
                 page.click("#mselBtn")
                 page.wait_for("!document.querySelector('#mselPanel')?.classList.contains('open')", timeout=3.0)
-                page.set_input_value("#iMin", "0.01")
-                page.set_input_value("#iMax", "0.01")
+                page.set_input_value("#iMin", "1")
+                page.set_input_value("#iMax", "1")
                 page.click("#startBtn")
                 st = srv.wait_until_idle(timeout=20.0, account=acc["account"])
                 self.assertEqual(st["accounts"][acc["account"]]["progress"]["sent"], 2)

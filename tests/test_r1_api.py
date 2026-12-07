@@ -555,6 +555,169 @@ class TestR1ApiEndpoints(unittest.TestCase):
                         ("李四", "wxid_share_d", "to_D"),
                     ])
 
+    def test_r2_schedule_settings_and_plan_integer_seconds_validation(self):
+        settings_path = os.path.join(self.data_dir, "settings.json")
+        if os.path.exists(settings_path):
+            os.remove(settings_path)
+        try:
+            # 1) 默认 /api/schedule 返回整数秒 180 / 300
+            st0, sc0 = self._req("GET", "/api/schedule")
+            self.assertEqual(st0, 200)
+            self.assertEqual(sc0["interval_min"], 180)
+            self.assertEqual(sc0["interval_max"], 300)
+
+            # 2) POST /api/schedule 接受合法整数秒并持久化
+            st_ok, sc_ok = self._req("POST", "/api/schedule", {
+                "interval_min": 5,
+                "interval_max": 12,
+            })
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(sc_ok["interval_min"], 5)
+            self.assertEqual(sc_ok["interval_max"], 12)
+            with open(settings_path, "r", encoding="utf-8") as f:
+                saved_before = f.read()
+
+            # 3) POST /api/schedule 拒绝小数/字符串小数/0/越界/倒挂/改单位，且不覆盖磁盘
+            for bad_payload in (
+                {"interval_min": 3.5, "interval_max": 10},
+                {"interval_min": "5.0", "interval_max": 10},
+                {"interval_min": "1e2", "interval_max": 200},
+                {"interval_min": 0, "interval_max": 10},
+                {"interval_min": 1, "interval_max": 36001},
+                {"interval_min": True, "interval_max": 10},
+                {"interval_min": 20, "interval_max": 10},
+                {"interval_unit": "minutes", "interval_min": 5},
+            ):
+                st_bad, res_bad = self._req("POST", "/api/schedule", bad_payload)
+                self.assertEqual(st_bad, 400, f"/api/schedule should 400 for {bad_payload!r}")
+                self.assertFalse(res_bad["ok"])
+                with open(settings_path, "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read(), saved_before)
+
+            # 4) POST /api/settings 锁定 interval_unit，拒绝非法值且不写盘
+            st_set_bad, res_set_bad = self._req("POST", "/api/settings", {
+                "interval_unit": "minutes",
+                "interval_min": 8,
+            })
+            self.assertEqual(st_set_bad, 400)
+            self.assertFalse(res_set_bad["ok"])
+            with open(settings_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), saved_before)
+
+            # 5) POST /api/plan（普通 + 编排）按整数秒生成并严格校验
+            targets = [
+                {"name": "正常好友一", "username": "wxid_ok1"},
+                {"name": "正常群一", "username": "2001@chatroom"},
+            ]
+            st_p, res_p = self._req("POST", "/api/plan", {
+                "account": self.acc_a,
+                "targets": targets,
+                "interval_min": 2,
+                "interval_max": 3,
+            })
+            self.assertEqual(st_p, 200)
+            pairs = res_p["plan"]["assignments"][0]["pairs"]
+            self.assertEqual(pairs[0]["delay_seconds"], 0)
+            self.assertIn(pairs[1]["delay_seconds"], (2, 3))
+            self.assertIs(type(res_p["plan"]["estimated_seconds"]), int)
+            self.assertIn(res_p["plan"]["estimated_seconds"], (2, 3))
+
+            st_cp, res_cp = self._req("POST", "/api/plan", {
+                "account": self.acc_a,
+                "targets": targets,
+                "campaign": True,
+                "interval_min": 2,
+                "interval_max": 3,
+            })
+            self.assertEqual(st_cp, 200)
+            self.assertIs(type(res_cp["plan"]["span_seconds"]), int)
+            self.assertIs(type(res_cp["plan"]["estimated_seconds"]), int)
+
+            for camp_flag in (False, True):
+                for bad_iv in (
+                    {"interval_min": 0, "interval_max": 3},
+                    {"interval_min": 3.5, "interval_max": 5},
+                    {"interval_min": "5.0", "interval_max": 10},
+                    {"interval_min": "1e2", "interval_max": 200},
+                    {"interval_min": 1, "interval_max": 36001},
+                    {"interval_min": 10, "interval_max": 5},
+                ):
+                    payload = {"account": self.acc_a, "targets": targets, **bad_iv}
+                    if camp_flag:
+                        payload["campaign"] = True
+                    st_b, r_b = self._req("POST", "/api/plan", payload)
+                    self.assertEqual(st_b, 400, f"/api/plan(campaign={camp_flag}) should 400 for {bad_iv!r}")
+                    self.assertFalse(r_b["ok"])
+        finally:
+            if os.path.exists(settings_path):
+                os.remove(settings_path)
+
+    def test_r2_execute_plan_logs_integer_seconds(self):
+        class _StubEngine:
+            account = "stub"
+
+            def send_to(self, target, text, display=None, username=None, **_kw):
+                return {"ok": True, "verified": True}
+
+        st_slot = server_mod.RT.bind_thread(None)
+        try:
+            plan = {
+                "_slot": st_slot,
+                "assignments": [{
+                    "index": 1,
+                    "pairs": [
+                        {"target": "正常好友一", "username": "wxid_ok1", "text": "第一条", "delay_seconds": 0},
+                        {"target": "正常群一", "username": "2001@chatroom", "text": "第二条", "delay_seconds": 3},
+                    ],
+                }],
+            }
+            with mock.patch.object(server_mod.time, "sleep"):
+                server_mod._execute_plan(_StubEngine(), plan)
+            log_msgs = [item["msg"] for item in server_mod.RT.logs]
+            self.assertTrue(
+                any("等待 3 秒后发送 -> 正常群一" in m for m in log_msgs),
+                f"Expected '等待 3 秒后发送 -> 正常群一' in {log_msgs!r}",
+            )
+            self.assertFalse(any("分钟后发送" in m for m in log_msgs))
+        finally:
+            server_mod.RT.unbind_thread()
+
+    def test_r3_app_version_default_override_and_manual_endpoints(self):
+        # 1) 默认 /api/app 返回 2.3.0，显式覆写 APP_VERSION 时原样保留
+        st_app, d_app = self._req("GET", "/api/app")
+        self.assertEqual(st_app, 200)
+        self.assertEqual(d_app["version"], "2.3.0")
+
+        with mock.patch.object(server_mod, "APP_VERSION", "2.0.6"):
+            st_ov, d_ov = self._req("GET", "/api/app")
+            self.assertEqual(st_ov, 200)
+            self.assertEqual(d_ov["version"], "2.0.6")
+
+        # 2) GET /api/manual 读取真实 docs/使用说明-给使用者.md
+        st_man, d_man = self._req("GET", "/api/manual")
+        self.assertEqual(st_man, 200)
+        self.assertTrue(d_man["ok"])
+        self.assertTrue(len(d_man["markdown"]) > 50)
+        self.assertIsInstance(d_man["has_pdf"], bool)
+        self.assertEqual(d_man["version"], "2.3.0")
+
+        # 3) GET /api/manual/pdf（若存在 PDF 返回 application/pdf；缺失时返回 404 JSON）
+        url_pdf = f"http://127.0.0.1:{self.port}/api/manual/pdf"
+        if d_man["has_pdf"]:
+            with urllib.request.urlopen(url_pdf, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("application/pdf", resp.headers.get("Content-Type", ""))
+                self.assertTrue(resp.read(8).startswith(b"%PDF-"))
+
+        with tempfile.TemporaryDirectory() as empty_docs:
+            with mock.patch.object(server_mod, "DOCS_DIR", empty_docs):
+                st_m404, r_m404 = self._req("GET", "/api/manual")
+                self.assertEqual(st_m404, 404)
+                self.assertFalse(r_m404["ok"])
+                st_p404, r_p404 = self._req("GET", "/api/manual/pdf")
+                self.assertEqual(st_p404, 404)
+                self.assertFalse(r_p404["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

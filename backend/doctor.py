@@ -313,8 +313,14 @@ def _check_settings(data_dir: str) -> Dict[str, Any]:
     import settings as ST
     s = ST.load(data_dir)
     problems: List[str] = []
-    if s["interval_min"] > s["interval_max"]:
-        problems.append("间隔下限大于上限")
+    i_min = s.get("interval_min")
+    i_max = s.get("interval_max")
+    if isinstance(i_min, bool) or not isinstance(i_min, int) or i_min < ST.INTERVAL_MIN_BOUND or i_min > ST.INTERVAL_MAX_BOUND:
+        problems.append("间隔下限（秒）必须为 %d~%d 的整数" % (ST.INTERVAL_MIN_BOUND, ST.INTERVAL_MAX_BOUND))
+    if isinstance(i_max, bool) or not isinstance(i_max, int) or i_max < ST.INTERVAL_MIN_BOUND or i_max > ST.INTERVAL_MAX_BOUND:
+        problems.append("间隔上限（秒）必须为 %d~%d 的整数" % (ST.INTERVAL_MIN_BOUND, ST.INTERVAL_MAX_BOUND))
+    if not problems and i_min > i_max:
+        problems.append("间隔下限（秒）大于上限（秒）")
     if s["send_window_start"] == s["send_window_end"] and s["enforce_window"]:
         problems.append("发送时段的起止相同（会被当成全天开放）")
     if not (s["hook_days"] or []):

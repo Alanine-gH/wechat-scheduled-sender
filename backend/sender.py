@@ -46,12 +46,39 @@ def _resolve_lock(lock: Any = None):
 WECHAT_MAIN_CLASS = "Qt51514QWindowIcon"
 # 注意：类名里的数字是 **Qt 版本**（Qt51514 = Qt 5.15.14，Qt624 = Qt 6.24），
 # 微信换 Qt 版本时这个类名就会变（实测 4.1.15.13 是 Qt51514QWindowIcon）。
-# 所以窗口匹配不能认死一个类名，改为「类名含 QWindowIcon」+ 标题含微信 + 尺寸够大。
-WECHAT_CLASS_HINT = "QWindowIcon"
+# 所以窗口匹配不能认死一个类名，改为「类名含 QWindowIcon」+ 标题含微信 + 尺寸够大；
+# 同时兼容微信 3.x 主窗口类 ``WeChatMainWndForPC``。
+WECHAT_4X_CLASS_HINT = "QWindowIcon"
+WECHAT_CLASS_HINT = WECHAT_4X_CLASS_HINT
+WECHAT_3X_CLASS = "WeChatMainWndForPC"
 WECHAT_TITLE_HINTS = ("微信", "Weixin", "WeChat")
 # 主窗口最小边长。窗口被拖小是常态（实测见过 296x388），门槛定高了会「找不到微信」。
 MIN_WINDOW_SIDE = 200
 PW_RENDERFULLCONTENT = 0x00000002
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+
+
+def detect_wechat_client_type(cls_name: str) -> str:
+    """根据 Win32 窗口类名识别微信客户端大版本：``'3x'`` / ``'4x'`` / ``''``。"""
+    cls = cls_name or ""
+    if WECHAT_3X_CLASS in cls:
+        return "3x"
+    if WECHAT_4X_CLASS_HINT in cls and "QWindowTool" not in cls:
+        return "4x"
+    return ""
+
+
+def _window_client_type(hwnd: int) -> str:
+    """查询窗口句柄对应的客户端大版本，失败时默认按 ``'4x'`` 处理。"""
+    if win32gui is not None and hwnd and hasattr(win32gui, "GetClassName"):
+        try:
+            ctype = detect_wechat_client_type(win32gui.GetClassName(hwnd) or "")
+            if ctype:
+                return ctype
+        except Exception:
+            pass
+    return "4x"
 
 
 # ---------------------------------------------------------------------------
@@ -59,8 +86,13 @@ PW_RENDERFULLCONTENT = 0x00000002
 # ---------------------------------------------------------------------------
 # 去掉空白、零宽字符、emoji、以及各种中英文装饰符号。
 # 群名里常见的 【】& 1️⃣ 之类会让「整名搜索」搜不到，
-# 所以改成「用归一化后的短关键词检索，再用模糊匹配认行」。
+# 所以改成「渐进短关键词检索 + 精确/归一化候选识别」。
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+_INVISIBLE_CHARS_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff\u2060]+")
+_CHAT_NAME_TAIL_RE = re.compile(r"(?:(?:长按|按住)鼠标\s*)?语音输入(?:文字)?$")
+_MEMBER_COUNT_TAIL_RE = re.compile(r"\s*[（(]\d+[)）]$")
+_CORE_DECOR_RE = re.compile(r"[^\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9\-]+")
+_TOKEN_SPLIT_RE = re.compile(r"[\s\-]+")
 
 _STRIP_RE = re.compile(
     r"[\s\u200b-\u200f\u2028-\u202f\u20d0-\u20ff\u2600-\u27bf\ufe0e\ufe0f"
@@ -74,26 +106,116 @@ def normalize_name(s: Optional[str]) -> str:
     return _STRIP_RE.sub("", s or "")
 
 
-def search_keys(name: str, max_len: int = 6) -> List[str]:
-    """给一个显示名，产出若干个检索词（按可用性排序）。
+def _strip_chat_suffixes(name: Optional[str], strip_member_count: bool = True) -> str:
+    """剥离会话标题/输入框附带的语音输入尾注与可选群成员数 ``(N)``。"""
+    s = _INVISIBLE_CHARS_RE.sub("", name or "").strip()
+    if not s:
+        return ""
+    s = _CHAT_NAME_TAIL_RE.sub("", s).strip()
+    if strip_member_count:
+        s = _MEMBER_COUNT_TAIL_RE.sub("", s).strip()
+    return s
 
-    优先用归一化后的前几个字（区分度通常最高）；不行再试尾部和原文。
+
+def _titles_match(candidate_name: str, target_names: List[str]) -> int:
+    """比较候选标题与目标名称列表，返回匹配度（0=不匹配，3=精确原文，2=剥离成员数精确，1=归一化匹配）。"""
+    cand_raw = _strip_chat_suffixes(candidate_name, strip_member_count=False)
+    if not cand_raw:
+        return 0
+    best = 0
+    for tgt in target_names:
+        tgt_raw = _strip_chat_suffixes(tgt, strip_member_count=False)
+        if not tgt_raw:
+            continue
+        if cand_raw == tgt_raw:
+            return 3
+        tgt_has_count = bool(_MEMBER_COUNT_TAIL_RE.search(tgt_raw))
+        if not tgt_has_count:
+            cand_stripped = _strip_chat_suffixes(cand_raw, strip_member_count=True)
+            tgt_stripped = _strip_chat_suffixes(tgt_raw, strip_member_count=True)
+            if cand_stripped and cand_stripped == tgt_stripped:
+                best = max(best, 2)
+                continue
+        else:
+            cand_stripped = cand_raw
+            tgt_stripped = tgt_raw
+        cn = normalize_name(cand_stripped)
+        tn = normalize_name(tgt_stripped)
+        if cn and tn and cn == tn:
+            best = max(best, 1)
+    return best
+
+
+def _is_raw_wx_id(val: Optional[str]) -> bool:
+    s = _INVISIBLE_CHARS_RE.sub("", val or "").strip()
+    if not s:
+        return False
+    return (
+        s.endswith(("@chatroom", "@openim"))
+        or s.startswith(("wxid_", "gh_"))
+        or s == "filehelper"
+    )
+
+
+def search_keys(
+    target: str,
+    display: Optional[str] = None,
+    max_keys: int = 5,
+) -> List[str]:
+    """生成有序、去重、最多 ``max_keys`` 个渐进搜索词。
+
+    顺序：
+      1. 完整显示名（如 ``测试``、``╰‿╯山西☜☞陕西-物流信息群``）
+      2. 装饰符号替换为单空格后的核心文本（如 ``山西 陕西-物流信息群``）
+      3. 长度 >= 2 的连续实义词（按长度降序，如 ``物流信息群``、``山西``、``陕西``）
+      4. 当核心纯实义串长度 >= 4 时补充前缀切片（``[:8]``、``[:4]``、``[:2]``）
     """
-    norm = normalize_name(name)
+    if isinstance(display, int):
+        # 兼容极少数把 max_len 当作第 2 参数的旧调用
+        display = None
+    disp_clean = _INVISIBLE_CHARS_RE.sub("", (display or "")).strip()
+    tgt_clean = _INVISIBLE_CHARS_RE.sub("", (target or "")).strip()
+    if disp_clean and not _is_raw_wx_id(disp_clean):
+        primary = disp_clean
+    elif tgt_clean and not _is_raw_wx_id(tgt_clean):
+        primary = tgt_clean
+    else:
+        primary = disp_clean or tgt_clean
+
+    if not primary:
+        return []
+
+    cands: List[str] = [primary]
+
+    # 2) 装饰符号替换为空格并折叠空白
+    core = _CORE_DECOR_RE.sub(" ", primary)
+    core = re.sub(r"\s+", " ", core).strip(" -")
+    if core and core != primary:
+        cands.append(core)
+
+    # 3) 最长连续 CJK/alnum 词（长度 >= 2），按长度降序保序
+    raw_tokens = [tok.strip("-") for tok in _TOKEN_SPLIT_RE.split(core or primary) if tok.strip("-")]
+    seen_tok: List[str] = []
+    for tok in raw_tokens:
+        if len(tok) >= 2 and tok not in seen_tok:
+            seen_tok.append(tok)
+    seen_tok.sort(key=lambda t: -len(t))
+    cands.extend(seen_tok)
+
+    # 4) 纯实义前缀切片
+    compact = re.sub(r"[^A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff]+", "", core or primary)
+    if len(compact) >= 4:
+        for plen in (8, 4, 2):
+            if len(compact) > plen:
+                cands.append(compact[:plen])
+
     out: List[str] = []
-    cands = []
-    if norm:
-        cands.append(norm[:max_len])
-        if len(norm) > max_len:
-            cands.append(norm[-max_len:])
-        cands.append(norm)
-    # 注意：不要把「带符号的原文」作为候选。
-    # 输入 `上海财税-【` 这类残缺符号串时，微信只会给「搜索网络结果」，
-    # 点进去就是搜一搜面板（实测）。
     for k in cands:
         k = (k or "").strip()
         if k and k not in out:
             out.append(k)
+            if len(out) >= max_keys:
+                break
     return out
 
 
@@ -154,8 +276,9 @@ def find_wechat_windows(
     def _cb(hwnd, _):
         try:
             cls = win32gui.GetClassName(hwnd)
-            # 兼容不同 Qt 版本的类名（Qt51514QWindowIcon / Qt624QWindowIcon …）
-            if WECHAT_CLASS_HINT not in cls or "QWindowTool" in cls:
+            # 兼容微信 4.x（Qt51514QWindowIcon / Qt624QWindowIcon …）与微信 3.x（WeChatMainWndForPC）
+            ctype = detect_wechat_client_type(cls)
+            if not ctype:
                 return True
             title = win32gui.GetWindowText(hwnd)
             if not any(x in title for x in WECHAT_TITLE_HINTS):
@@ -198,6 +321,7 @@ def find_wechat_windows(
                 "cls": cls,
                 "rect": (l, t, r, b),
                 "area": int(max(0, w) * max(0, h)),
+                "client_type": ctype,
             })
         except Exception:
             pass
@@ -331,89 +455,160 @@ def ensure_window_visible(
 VERIFIED_WECHAT_VERSIONS = ("4.1.15.13", "4.1.15.53", "4.2.0.13")
 
 
-_VERSION_DIR_RE = re.compile(r"^\d+\.\d+(\.\d+)*$")
+_VERSION_DIR_RE = re.compile(r"^\[?(\d+\.\d+(?:\.\d+)*)\]?$")
+
+
+def _pe_file_version(path: str) -> Optional[str]:
+    """从 PE 文件资源读取版本号（失败返回 None）。"""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        ver_dll = ctypes.windll.version
+        size = ver_dll.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        if not ver_dll.GetFileVersionInfoW(path, 0, size, buf):
+            return None
+
+        class _VS_FIXEDFILEINFO(ctypes.Structure):
+            _fields_ = [
+                ("dwSignature", ctypes.c_uint32),
+                ("dwStrucVersion", ctypes.c_uint32),
+                ("dwFileVersionMS", ctypes.c_uint32),
+                ("dwFileVersionLS", ctypes.c_uint32),
+                ("dwProductVersionMS", ctypes.c_uint32),
+                ("dwProductVersionLS", ctypes.c_uint32),
+                ("dwFileFlagsMask", ctypes.c_uint32),
+                ("dwFileFlags", ctypes.c_uint32),
+                ("dwFileOS", ctypes.c_uint32),
+                ("dwFileType", ctypes.c_uint32),
+                ("dwFileSubtype", ctypes.c_uint32),
+                ("dwFileDateMS", ctypes.c_uint32),
+                ("dwFileDateLS", ctypes.c_uint32),
+            ]
+
+        ptr = ctypes.POINTER(_VS_FIXEDFILEINFO)()
+        ln = ctypes.c_uint(0)
+        if not ver_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(ln)):
+            return None
+        ffi = ptr.contents
+        if ffi.dwSignature != 0xFEEF04BD:
+            return None
+        return "%d.%d.%d.%d" % (
+            (ffi.dwFileVersionMS >> 16) & 0xFFFF,
+            ffi.dwFileVersionMS & 0xFFFF,
+            (ffi.dwFileVersionLS >> 16) & 0xFFFF,
+            ffi.dwFileVersionLS & 0xFFFF,
+        )
+    except Exception:
+        return None
 
 
 def detect_wechat_version() -> Optional[str]:
-    """推断正在运行的微信版本（形如 ``4.2.0.11``）。
-
-    微信 4.x 有两种安装结构，两种都要认：
-      * ``<安装目录>\\<版本>\\Weixin.exe``     —— exe 就在版本目录里
-      * ``<安装目录>\\Weixin.exe`` + ``<安装目录>\\<版本>\\Weixin.dll``
-        —— exe 是启动器，真正带版本的是子目录里的 Weixin.dll
-        （本机就是这种：``C:\\soft\\Weixin\\Weixin.exe`` 与 ``4.2.0.11\\``）
-    """
+    """推断正在运行的微信版本（同时支持 4.x ``Weixin.exe`` 与 3.x ``WeChat.exe``）。"""
     try:
         import psutil
     except Exception:
         return None
 
-    exe = None
+    exe_4x = None
+    exe_3x = None
     try:
         for p in psutil.process_iter(["name", "exe"]):
             try:
-                if (p.info.get("name") or "").lower().startswith("weixin"):
-                    e = p.info.get("exe")
-                    if e:
-                        exe = e
-                        break
+                pname = (p.info.get("name") or "").lower()
+                e = p.info.get("exe")
+                if not e:
+                    continue
+                if pname.startswith("weixin") and exe_4x is None:
+                    exe_4x = e
+                elif (pname == "wechat.exe" or pname == "wechat" or pname.startswith("wechat.")) and exe_3x is None:
+                    exe_3x = e
             except Exception:
                 continue
     except Exception:
         return None
-    if not exe:
-        return None
 
-    base = os.path.dirname(exe)
-    # 情况 A：exe 自身就在版本目录里
-    if _VERSION_DIR_RE.match(os.path.basename(base)):
-        return os.path.basename(base)
+    for exe, dll_name in ((exe_4x, "Weixin.dll"), (exe_3x, "WeChatWin.dll")):
+        if not exe:
+            continue
+        base = os.path.dirname(exe)
+        # 情况 A：exe 自身就在版本目录里（含 3.x `[3.9.10.27]`）
+        m_base = _VERSION_DIR_RE.match(os.path.basename(base))
+        if m_base:
+            return m_base.group(1)
 
-    # 情况 B：启动器旁边按版本命名的子目录，取 Weixin.dll 最新的那个
-    try:
-        cands = []
-        for n in os.listdir(base):
-            full = os.path.join(base, n)
-            if not (os.path.isdir(full) and _VERSION_DIR_RE.match(n)):
-                continue
-            dll = os.path.join(full, "Weixin.dll")
-            cands.append((os.path.getmtime(dll) if os.path.exists(dll) else 0, n))
-        if cands:
-            cands.sort(reverse=True)
-            return cands[0][1]
-    except Exception:
-        pass
+        # 情况 B：启动器旁边按版本命名的子目录（4.x Weixin.dll / 3.x [3.9.x]\WeChatWin.dll）
+        try:
+            cands = []
+            for n in os.listdir(base):
+                full = os.path.join(base, n)
+                m = _VERSION_DIR_RE.match(n)
+                if not (os.path.isdir(full) and m):
+                    continue
+                dll = os.path.join(full, dll_name)
+                cands.append((os.path.getmtime(dll) if os.path.exists(dll) else 0, m.group(1)))
+            if cands:
+                cands.sort(reverse=True)
+                return cands[0][1]
+        except Exception:
+            pass
+
+        # 情况 C：回退读取 DLL / EXE 文件版本信息
+        for fp in (os.path.join(base, dll_name), exe):
+            ver = _pe_file_version(fp)
+            if ver:
+                return ver
     return None
 
 
 # ---------------------------------------------------------------------------
-# UIA gate 热激活
+# UIA gate 热激活 & 就绪探测（兼容 4.x Qt gate 与 3.x 原生 MSAA/UIA）
 # ---------------------------------------------------------------------------
+def _3x_tree_ready(root) -> bool:
+    """微信 3.x 原生窗口无 mmui::MainView，存在有效子控件或 Edit/List 即就绪。"""
+    if root is None:
+        return False
+    try:
+        children = root.GetChildren()
+        if children:
+            return True
+    except Exception:
+        pass
+    try:
+        ed = root.EditControl(searchDepth=12)
+        if ed is not None and ed.Exists(0.2):
+            return True
+    except Exception:
+        pass
+    try:
+        lst = root.ListControl(searchDepth=12)
+        if lst is not None and lst.Exists(0.2):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def wake_accessibility(hwnd: int, retries: int = 3, lock: Any = None) -> bool:
-    """热激活 accessibility gate 并校验控件树是否实体化。
-
-    微信重启/升级/重登后 gate byte 会重置为 0，控件树退回空壳；
-    这里做多次重试，每次重新写入并校验。
-
-    注意：第三方 ``wake(verify=True)`` 的「UIA 树已物化」只要求根控件
-    ClassName 以 mmui:: 开头，**空壳也算成功**，不能拿它当结果。
-    一律以本项目 ``_uia_ready``（要求 MainView 或 >=3 个 mmui 子控件）为准，
-    否则会放行空壳树，重演 v2.0.2「47 张全群消息」误截事故。
-    """
+    """热激活 accessibility gate 并校验控件树是否实体化（3.x 原生直通，4.x 唤醒 Qt gate）。"""
+    ctype = _window_client_type(hwnd)
     for i in range(retries):
         # ensure_window_visible 自己管理短临界区，restore 静置 0.8s 在锁外完成；
         # 此处绝不可把 ensure_window_visible 包在 _resolve_lock(lock) 里，否则
         # 0.8s 睡眠会持锁阻塞另一实例。
         ensure_window_visible(hwnd, lock=lock, fast_if_visible=True)
-        with _resolve_lock(lock):
-            try:
-                from wechatauto import accessibility as _acc
+        if ctype != "3x":
+            with _resolve_lock(lock):
                 try:
-                    _acc.wake([hwnd], set_flag=True, verify=True)
+                    from wechatauto import accessibility as _acc
+                    try:
+                        _acc.wake([hwnd], set_flag=True, verify=True)
+                    except Exception:
+                        pass
                 except Exception:
                     pass
-            except Exception:
-                pass
 
         if _uia_ready(hwnd, timeout=4.0, lock=lock):
             return True
@@ -445,37 +640,35 @@ def _count_mmui(root, max_depth: int = 4) -> int:
 
 
 def _uia_ready(hwnd: int, timeout: float = 5.0, need: int = 3, lock: Any = None) -> bool:
-    """检查控件树是否已实体化（gate 是否生效）。
-
-    判定用两个信号，命中任一即可：
-
-    1. 能按 AutomationId 找到主容器 ``MainView``。它是各页面（聊天/通讯录/
-       朋友圈）共同的根容器，gate 生效就必然存在 —— 最可靠。
-    2. 树里出现 >= need 个 ``mmui::`` 控件。
-
-    注意第 2 条必须数到第 6 层：``mmui::MainView`` 本身就在第 4 层
-    （窗口 → Pane → QWidget → QStackedWidget → MainView），
-    只数 4 层会得到很少的计数，从而把「已就绪」误判成「gate 未生效」。
-    """
+    """检查控件树是否已实体化。3.x 只需有效子控件树，4.x 需 MainView 或 >= need 个 mmui:: 控件。"""
+    ctype = _window_client_type(hwnd)
     deadline = time.time() + timeout
     # 只读树探测绝不能持有全局 INTERACTION_LOCK（Exists(0.4) 轮询会阻塞
     # 另一微信实例的发送）；只有调用方显式传入自定义 per-engine lock 时
     # 才用该局部锁做树读取互斥。
     tree_lock = lock if (lock is not None and lock is not INTERACTION_LOCK) else None
+
+    def _probe(root_ctrl) -> bool:
+        if root_ctrl is None:
+            return False
+        if ctype == "3x":
+            return _3x_tree_ready(root_ctrl)
+        if root_ctrl.GroupControl(searchDepth=30, AutomationId="MainView").Exists(0.4):
+            return True
+        if _count_mmui(root_ctrl, 6) >= need:
+            return True
+        return False
+
     while time.time() < deadline:
         try:
             root = auto.ControlFromHandle(hwnd)
             if root is not None:
                 if tree_lock is not None:
                     with tree_lock:
-                        if root.GroupControl(searchDepth=30, AutomationId="MainView").Exists(0.4):
-                            return True
-                        if _count_mmui(root, 6) >= need:
+                        if _probe(root):
                             return True
                 else:
-                    if root.GroupControl(searchDepth=30, AutomationId="MainView").Exists(0.4):
-                        return True
-                    if _count_mmui(root, 6) >= need:
+                    if _probe(root):
                         return True
         except Exception:
             pass
@@ -536,9 +729,127 @@ def capture_window(hwnd: int, out_path: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# 透明渲染层穿透点击（兼容 Win32 4.x MMUIRenderSubWindowHW 与无参 Mock.Click）
+# ---------------------------------------------------------------------------
+def _clear_transparent_chain(x: int, y: int, target_hwnd: int = 0) -> List[Tuple[int, int]]:
+    """摘掉目标窗口在 ``(x, y)`` 处子窗口链上的 ``WS_EX_TRANSPARENT``。"""
+    if not target_hwnd:
+        return []
+    try:
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        if not u.IsWindow(int(target_hwnd)):
+            return []
+        target_pid = ctypes.c_ulong(0)
+        u.GetWindowThreadProcessId(int(target_hwnd), ctypes.byref(target_pid))
+        cur = u.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+    except Exception:
+        return []
+    saved: List[Tuple[int, int]] = []
+    for _ in range(6):
+        if not cur:
+            break
+        try:
+            if target_pid.value:
+                cpid = ctypes.c_ulong(0)
+                u.GetWindowThreadProcessId(int(cur), ctypes.byref(cpid))
+                if cpid.value and cpid.value != target_pid.value:
+                    break
+            ex = ctypes.c_long(u.GetWindowLongW(int(cur), GWL_EXSTYLE)).value & 0xFFFFFFFF
+            if ex & WS_EX_TRANSPARENT:
+                u.SetWindowLongW(int(cur), GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT)
+                saved.append((int(cur), ex))
+            cur = u.GetParent(int(cur))
+        except Exception:
+            break
+    if saved:
+        time.sleep(0.03)
+    return saved
+
+
+def _restore_transparent_chain(saved: List[Tuple[int, int]]) -> None:
+    if not saved:
+        return
+    try:
+        u = ctypes.windll.user32
+        for h, ex in saved:
+            try:
+                u.SetWindowLongW(int(h), GWL_EXSTYLE, int(ex))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _click_control(ctrl: Any, hwnd: int = 0) -> bool:
+    """用零参数 ``ctrl.Click()`` 点击控件，并在真实 4.x 窗口上处理 ``WS_EX_TRANSPARENT``。"""
+    if ctrl is None:
+        return False
+    saved: List[Tuple[int, int]] = []
+    try:
+        rect = getattr(ctrl, "BoundingRectangle", None)
+        if rect is not None and hwnd:
+            cx = int((rect.left + rect.right) / 2)
+            cy = int((rect.top + rect.bottom) / 2)
+            if (rect.right - rect.left) > 0 and (rect.bottom - rect.top) > 0:
+                saved = _clear_transparent_chain(cx, cy, target_hwnd=hwnd)
+        ctrl.Click()
+        return True
+    except Exception:
+        return False
+    finally:
+        _restore_transparent_chain(saved)
+
+
+# ---------------------------------------------------------------------------
 # 发送引擎
 # ---------------------------------------------------------------------------
 class SendEngine:
+    @property
+    def client_type(self) -> str:
+        cached = getattr(self, "_client_type", None)
+        if cached in ("3x", "4x"):
+            return cached
+        hwnd = getattr(self, "hwnd", 0)
+        if win32gui is not None and hwnd and hasattr(win32gui, "GetClassName"):
+            try:
+                ctype = detect_wechat_client_type(win32gui.GetClassName(hwnd) or "")
+                if ctype:
+                    return ctype
+            except Exception:
+                pass
+        root = getattr(self, "root", None)
+        if root is not None:
+            try:
+                cls = getattr(root, "ClassName", "") or ""
+                if WECHAT_3X_CLASS in cls:
+                    return "3x"
+            except Exception:
+                pass
+        return "4x"
+
+    def _window_rect(self) -> Tuple[int, int, int, int]:
+        hwnd = getattr(self, "hwnd", 0)
+        if win32gui is not None and hwnd and hasattr(win32gui, "GetWindowRect"):
+            try:
+                l, t, r, b = win32gui.GetWindowRect(hwnd)
+                return int(l), int(t), int(r), int(b)
+            except Exception:
+                pass
+        return (0, 0, 0, 0)
+
+    def _dpi_scale(self) -> float:
+        hwnd = getattr(self, "hwnd", 0)
+        try:
+            u = ctypes.windll.user32
+            if hwnd and hasattr(u, "GetDpiForWindow"):
+                dpi = u.GetDpiForWindow(int(hwnd))
+                if dpi and dpi > 0:
+                    return float(dpi) / 96.0
+        except Exception:
+            pass
+        return 1.0
+
     def _lock(self):
         return getattr(self, "interaction_lock", None) or INTERACTION_LOCK
 
@@ -601,24 +912,24 @@ class SendEngine:
     def _uia_alive(self) -> bool:
         """控件树现在还在不在（廉价只读检查，不持全局 INTERACTION_LOCK）。"""
         try:
+            ctype = self.client_type
             lock = self._lock()
             tree_lock = lock if (lock is not None and lock is not INTERACTION_LOCK) else None
+
+            def _check(root_ctrl) -> bool:
+                if root_ctrl is None:
+                    return False
+                if ctype == "3x":
+                    return _3x_tree_ready(root_ctrl)
+                if _count_mmui(root_ctrl, 4) >= 1:
+                    return True
+                return root_ctrl.GroupControl(searchDepth=30,
+                                              AutomationId="MainView").Exists(0.25)
+
             if tree_lock is not None:
                 with tree_lock:
-                    root = auto.ControlFromHandle(self.hwnd)
-                    if root is None:
-                        return False
-                    if _count_mmui(root, 4) >= 1:
-                        return True
-                    return root.GroupControl(searchDepth=30,
-                                             AutomationId="MainView").Exists(0.25)
-            root = auto.ControlFromHandle(self.hwnd)
-            if root is None:
-                return False
-            if _count_mmui(root, 4) >= 1:
-                return True
-            return root.GroupControl(searchDepth=30,
-                                     AutomationId="MainView").Exists(0.25)
+                    return _check(auto.ControlFromHandle(self.hwnd))
+            return _check(auto.ControlFromHandle(self.hwnd))
         except Exception:
             return False
 
@@ -683,11 +994,18 @@ class SendEngine:
         if not self.hwnd:
             raise RuntimeError("未找到微信主窗口，请先启动并登录微信")
         self.root = None
+        if win32gui is not None and hasattr(win32gui, "GetClassName"):
+            try:
+                ctype = detect_wechat_client_type(win32gui.GetClassName(self.hwnd) or "")
+                if ctype:
+                    self._client_type = ctype
+            except Exception:
+                pass
         # 最近一次成功打开的会话 username，避免重名联系人连续发送时误判为已在目标会话
         self._last_opened_username: Optional[str] = None
-        # 最近一次 open_chat 失败的原因（供日志展示，便于定位）
+        # 最近一次 open_chat 失败的原因与诊断 token（供日志与排查展示）
         self.last_open_error: Optional[str] = None
-        # 会话列表找不到目标时的具体原因（翻了几屏、扫了几项）
+        self.last_open_reason: Optional[str] = None
         self.last_session_error: Optional[str] = None
         # 取消回调：一次发送最长可能几十秒，不能只在「两条之间」判停止，
         # 必须能在发送过程内部被叫停（否则点了停止还会继续发下一条）。
@@ -736,29 +1054,112 @@ class SendEngine:
         )
 
     # -- 控件查找 ----------------------------------------------------------
+    SEARCH_EDIT_EXCLUDE_ANCESTORS = (
+        "chat_history",
+        "group_member",
+        "chat_detail",
+        "Forward",
+        "search_record",
+        "聊天记录",
+        "查找聊天内容",
+        "ChatHistory",
+    )
+    NETWORK_ROW_HINTS = (
+        "搜索网络结果",
+        "搜一搜",
+        "网络查找",
+        "查找微信号",
+        "微信号/手机号",
+        "网络结果",
+        "搜索文章",
+    )
+    STOP_SECTION_HINTS = ("聊天记录",) + NETWORK_ROW_HINTS
+    SKIP_SECTION_HEADERS = {
+        "最常使用",
+        "最近使用",
+        "联系人",
+        "群聊",
+        "公众号",
+        "企业微信联系人",
+        "功能",
+        "更多联系人",
+        "更多群聊",
+    }
+
+    @classmethod
+    def _has_excluded_ancestor(cls, ctrl: Any, max_hops: int = 8) -> bool:
+        cur = ctrl
+        for hop in range(max_hops):
+            if cur is None:
+                return False
+            try:
+                aid = str(getattr(cur, "AutomationId", "") or "")
+                cname = str(getattr(cur, "ClassName", "") or "")
+                nm = str(getattr(cur, "Name", "") or "")
+                if hop == 0 and (cname == "mmui::ChatInputField" or nm in ("输入", "Input")):
+                    return True
+                for bad in cls.SEARCH_EDIT_EXCLUDE_ANCESTORS:
+                    if bad in aid or bad in cname or bad in nm:
+                        return True
+                if not hasattr(cur, "GetParentControl"):
+                    return False
+                nxt = cur.GetParentControl()
+                if nxt is None or nxt is cur:
+                    return False
+                cur = nxt
+            except Exception:
+                return False
+        return False
+
+    def _walk_controls(self, root: Any, max_depth: int = 12):
+        if root is None or not hasattr(root, "GetChildren"):
+            return
+        stack = [(root, 0)]
+        while stack:
+            node, depth = stack.pop(0)
+            if depth > max_depth:
+                continue
+            try:
+                children = node.GetChildren() or []
+            except Exception:
+                continue
+            for ch in children:
+                yield ch
+                if depth + 1 <= max_depth:
+                    stack.append((ch, depth + 1))
+
     def _search_box(self, min_width: int = 24):
-        """取搜索输入框；不可用时返回 None（不抛异常）。
-
-        微信 4.2.x 起搜索框控件可能换了类名，所以**不认死一个类名**，
-        按可靠性依次尝试多种定位方式。
-
-        另外搜索框会「缩起来」：窗口变窄、或拖动分隔条把会话列表压窄时，
-        会折叠成只剩一个放大镜图标。这种控件宽度接近 0，
-        SendKeys 打不进字却会让调用方以为「已经输入了关键词」，所以要拒绝。
-        """
+        """取搜索输入框（兼容 4.x mmui 与 3.x 原生窗口）；不可用或折叠时返回 None。"""
         if self.root is None:
             return None
+        ctype = self.client_type
+        wl, wt, wr, wb = self._window_rect()
+        ww, wh = wr - wl, wb - wt
         cands = []
         try:
-            cands.append(self.root.EditControl(
-                searchDepth=30, ClassName="mmui::XValidatorTextEdit"))
-            # 4.2.x 备选：按 AutomationId 找
-            for aid in ("search_input", "search_field", "search_edit"):
-                cands.append(self.root.EditControl(searchDepth=30, AutomationId=aid))
-            # 再备选：搜索容器里的任意 EditControl
-            sf = self.root.GroupControl(searchDepth=30, ClassName="mmui::XSearchField")
-            if sf.Exists(0.2):
-                cands.append(sf.EditControl(searchDepth=6))
+            if ctype == "3x":
+                for aid in ("search_input", "search_field", "search_edit"):
+                    cands.append(self.root.EditControl(searchDepth=30, AutomationId=aid))
+                for nm in ("搜索", "Search"):
+                    cands.append(self.root.EditControl(searchDepth=30, Name=nm))
+                for ch in self._walk_controls(self.root, max_depth=10):
+                    try:
+                        if getattr(ch, "ControlTypeName", "") == "EditControl":
+                            ch_nm = (getattr(ch, "Name", "") or "").strip()
+                            ch_aid = (getattr(ch, "AutomationId", "") or "").strip()
+                            if ch_nm in ("搜索", "Search") or ch_aid in ("search_input", "search_field", "search_edit"):
+                                cands.append(ch)
+                    except Exception:
+                        continue
+            else:
+                for aid in ("search_input", "search_field", "search_edit"):
+                    cands.append(self.root.EditControl(searchDepth=30, AutomationId=aid))
+                cands.append(self.root.EditControl(
+                    searchDepth=30, ClassName="mmui::XValidatorTextEdit"))
+                cands.append(self.root.EditControl(searchDepth=30, Name="搜索"))
+                sf = self.root.GroupControl(searchDepth=30, ClassName="mmui::XSearchField")
+                if sf is not None and sf.Exists(0.2):
+                    cands.append(sf.EditControl(searchDepth=6))
         except Exception:
             return None
 
@@ -766,25 +1167,116 @@ class SendEngine:
             try:
                 if ed is None or not ed.Exists(0.25):
                     continue
-                r = ed.BoundingRectangle
-                if (r.right - r.left) < min_width or (r.bottom - r.top) < 10:
+                if self._has_excluded_ancestor(ed):
+                    continue
+                ed_aid = str(getattr(ed, "AutomationId", "") or "")
+                ed_cls = str(getattr(ed, "ClassName", "") or "")
+                ed_nm = str(getattr(ed, "Name", "") or "")
+                has_search_id = (
+                    ed_aid in ("search_input", "search_field", "search_edit")
+                    or ed_cls == "mmui::XValidatorTextEdit"
+                    or ed_nm in ("搜索", "Search")
+                )
+                r = getattr(ed, "BoundingRectangle", None)
+                if r is not None:
+                    if (r.right - r.left) < min_width or (r.bottom - r.top) < 10:
+                        continue
+                    if ctype == "3x" and ww > 0 and wh > 0:
+                        if r.top > wt + int(wh * 0.28) or r.left > wl + int(ww * 0.58):
+                            continue
+                elif not has_search_id:
+                    continue
+                if not has_search_id and ed_cls == "mmui::ChatInputField":
                     continue
                 return ed
             except Exception:
                 continue
         return None
 
-    def _ensure_search_box(self, timeout: float = 6.0):
-        """尽最大努力拿到可用的搜索框，失败返回 None。
+    def _click_search_icon(self) -> bool:
+        if self.root is None:
+            return False
+        c = self._search_field_container()
+        if c is not None:
+            try:
+                for ch in (c.GetChildren() or []):
+                    if getattr(ch, "ControlTypeName", "") == "ButtonControl" and not self._has_excluded_ancestor(ch):
+                        with self._lock():
+                            self._reassert_foreground()
+                            _click_control(ch, hwnd=self.hwnd)
+                        return True
+            except Exception:
+                pass
+        try:
+            btn = self.root.ButtonControl(searchDepth=30, Name="搜索")
+            if btn is not None and btn.Exists(0.25) and not self._has_excluded_ancestor(btn):
+                with self._lock():
+                    self._reassert_foreground()
+                    _click_control(btn, hwnd=self.hwnd)
+                return True
+        except Exception:
+            pass
+        return False
 
-        依次尝试：
-          1. 直接找（搜索框正常展开时命中）
-          2. Ctrl+F —— 微信的「搜索」快捷键，会把搜索框唤出并聚焦
-          3. 点 ``mmui::XSearchField`` 容器（把折叠状态展开）
-          4. 点容器里的放大镜图标按钮
-        每一步之后都重新检查一次，全部失败才放弃。
-        """
-        deadline = time.time() + timeout
+    def _activate_chat_tab(self) -> bool:
+        if self.root is None:
+            return False
+        for tab_name in ("微信", "聊天", "Chats"):
+            try:
+                tab = self.root.ButtonControl(searchDepth=30, Name=tab_name)
+                if tab is not None and tab.Exists(0.3):
+                    with self._lock():
+                        self._reassert_foreground()
+                        _click_control(tab, hwnd=self.hwnd)
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _geometric_search_focus(self) -> bool:
+        """窄窗/DPI/无 UIA 搜索框的相对几何兜底点击 + Ctrl+F（仅真实 OS 窗口执行）。"""
+        hwnd = getattr(self, "hwnd", 0)
+        if not hwnd:
+            return False
+        try:
+            u = ctypes.windll.user32
+            if not u.IsWindow(int(hwnd)):
+                return False
+        except Exception:
+            return False
+        wl, wt, wr, wb = self._window_rect()
+        ww, wh = wr - wl, wb - wt
+        if ww < MIN_WINDOW_SIDE or wh < MIN_WINDOW_SIDE:
+            return False
+        dpi_scale = self._dpi_scale()
+        x = wl + min(int(ww * 0.22), max(110, int(150 * dpi_scale)))
+        y = wt + max(30, min(52, int(wh * 0.05)))
+        x = max(wl + 8, min(wr - 8, x))
+        y = max(wt + 8, min(wb - 8, y))
+        with self._lock():
+            self._reassert_foreground()
+            saved = _clear_transparent_chain(x, y, target_hwnd=hwnd)
+            try:
+                ctypes.windll.user32.SetCursorPos(int(x), int(y))
+                time.sleep(0.05)
+                ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)
+                time.sleep(0.03)
+                ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)
+            except Exception:
+                pass
+            finally:
+                _restore_transparent_chain(saved)
+            try:
+                auto.SendKeys("{Ctrl}f", waitTime=0.15)
+            except Exception:
+                pass
+        return True
+
+    def _ensure_search_box(self, timeout: float = 4.5):
+        """尽最大努力拿到可用的搜索框，失败返回 None（兼容窄窗/折叠图标/3.x/DPI）。"""
+        if self.root is None:
+            return None
+        deadline = time.monotonic() + timeout
 
         def ok():
             box = self._search_box()
@@ -799,36 +1291,55 @@ class SendEngine:
                 self._reassert_foreground()
                 auto.SendKeys("{Ctrl}f", waitTime=0.15)
 
-        attempts = (
+        def _tab_then_ctrl_f():
+            self._activate_chat_tab()
+            time.sleep(0.3)
+            _send_ctrl_f()
+
+        wl, wt, wr, wb = self._window_rect()
+        ww, wh = wr - wl, wb - wt
+        is_narrow = (ww > 0 and wh > 0) and (ww < 560 or wh >= int(ww * 1.15))
+
+        attempts = [
             ("Ctrl+F 唤出搜索", _send_ctrl_f),
-            ("点击搜索框容器", lambda: self._click_search_field()),
-            ("点击放大镜图标", lambda: self._click_search_icon()),
-        )
-        for name, act in attempts:
-            if time.time() >= deadline:
+            ("点击放大镜图标", self._click_search_icon),
+            ("点击搜索框容器", self._click_search_field),
+            ("切回聊天栏并Ctrl+F", _tab_then_ctrl_f),
+        ]
+        if is_narrow:
+            # 窄屏下先试放大镜/切标签页也可加速展开
+            attempts = [
+                ("Ctrl+F 唤出搜索", _send_ctrl_f),
+                ("点击放大镜图标", self._click_search_icon),
+                ("切回聊天栏并Ctrl+F", _tab_then_ctrl_f),
+                ("点击搜索框容器", self._click_search_field),
+            ]
+        attempts.append(("DPI相对坐标兜底", self._geometric_search_focus))
+
+        for _name, act in attempts:
+            if time.monotonic() >= deadline or self.cancelled():
                 break
             try:
                 act()
             except Exception:
                 pass
-            time.sleep(0.9)
+            time.sleep(0.35)
             box = ok()
             if box is not None:
                 return box
 
-        # 最后再等一等（有些布局要等动画结束才把 EditControl 渲染出来）
-        while time.time() < deadline:
+        while time.monotonic() < deadline and not self.cancelled():
             box = ok()
             if box is not None:
                 return box
-            time.sleep(0.3)
+            time.sleep(0.2)
         return None
 
     def _search_field_container(self):
         if self.root is None:
             return None
         c = self.root.GroupControl(searchDepth=30, ClassName="mmui::XSearchField")
-        return c if c.Exists(0.3) else None
+        return c if c is not None and c.Exists(0.3) else None
 
     def _click_search_field(self) -> None:
         c = self._search_field_container()
@@ -836,69 +1347,152 @@ class SendEngine:
             try:
                 with self._lock():
                     self._reassert_foreground()
-                    c.Click()
+                    _click_control(c, hwnd=self.hwnd)
             except Exception:
                 pass
-
-    def _click_search_icon(self) -> None:
-        c = self._search_field_container()
-        if c is None:
-            return
-        try:
-            for ch in c.GetChildren():
-                if ch.ControlTypeName == "ButtonControl":
-                    with self._lock():
-                        self._reassert_foreground()
-                        ch.Click()
-                    return
-        except Exception:
-            pass
 
     def _search_list(self):
         if self.root is None:
             return None
-        lst = self.root.ListControl(searchDepth=30, AutomationId="search_list")
-        return lst if lst.Exists(0.3) else None
+        try:
+            lst = self.root.ListControl(searchDepth=30, AutomationId="search_list")
+            if lst is not None and lst.Exists(0.25):
+                return lst
+        except Exception:
+            pass
+        if self.client_type == "3x":
+            for nm in ("搜索结果", "Search Results"):
+                try:
+                    lst = self.root.ListControl(searchDepth=30, Name=nm)
+                    if lst is not None and lst.Exists(0.25):
+                        return lst
+                except Exception:
+                    continue
+        for ch in self._walk_controls(self.root, max_depth=10):
+            try:
+                if getattr(ch, "ControlTypeName", "") == "ListControl":
+                    aid = str(getattr(ch, "AutomationId", "") or "")
+                    nm = str(getattr(ch, "Name", "") or "")
+                    if aid == "search_list" or aid.endswith(".search_list"):
+                        if ch.Exists(0.2):
+                            return ch
+                    if self.client_type == "3x" and nm in ("搜索结果", "Search Results") and ch.Exists(0.2):
+                        return ch
+            except Exception:
+                continue
+        return None
 
     def _session_list(self):
         if self.root is None:
             return None
         lst = self.root.ListControl(searchDepth=30, AutomationId="session_list")
-        return lst if lst.Exists(0.3) else None
+        if lst is not None and lst.Exists(0.3):
+            return lst
+        if self.client_type == "3x":
+            for nm in ("会话", "会话列表", "Chats"):
+                try:
+                    lst3 = self.root.ListControl(searchDepth=30, Name=nm)
+                    if lst3 is not None and lst3.Exists(0.3):
+                        return lst3
+                except Exception:
+                    continue
+        return None
 
     def _input_field(self):
         if self.root is None:
             return None
+        if self.client_type == "3x":
+            for nm in ("输入", "Input"):
+                try:
+                    ed = self.root.EditControl(searchDepth=30, Name=nm)
+                    if ed is not None and ed.Exists(0.3) and not self._has_excluded_ancestor(ed, max_hops=8):
+                        return ed
+                except Exception:
+                    pass
+            wl, wt, wr, wb = self._window_rect()
+            ww, wh = wr - wl, wb - wt
+            for ch in self._walk_controls(self.root, max_depth=12):
+                try:
+                    if getattr(ch, "ControlTypeName", "") != "EditControl":
+                        continue
+                    aid = str(getattr(ch, "AutomationId", "") or "")
+                    nm = str(getattr(ch, "Name", "") or "").strip()
+                    if aid in ("search_input", "search_field", "search_edit") or nm in ("搜索", "Search"):
+                        continue
+                    r = getattr(ch, "BoundingRectangle", None)
+                    if r is not None and ww > 0 and wh > 0:
+                        if r.top <= wt + int(wh * 0.28) and r.left <= wl + int(ww * 0.58):
+                            continue
+                    if ch.Exists(0.2):
+                        return ch
+                except Exception:
+                    continue
+            return None
         ed = self.root.EditControl(searchDepth=30, ClassName="mmui::ChatInputField")
-        return ed if ed.Exists(0.3) else None
+        return ed if ed is not None and ed.Exists(0.3) else None
 
     def current_chat_name(self) -> Optional[str]:
-        """输入框的 Name 会反映当前会话名，用作发送前校验。"""
+        """读取当前会话名（4.x 来自输入框 Name，3.x 优先输入框非常规 Name 否则读右栏会话标题）。"""
         try:
             f = self._input_field()
             if f is not None:
-                return (f.Name or "").strip() or None
+                nm = (getattr(f, "Name", None) or "").strip()
+                if nm and not (self.client_type == "3x" and nm in ("输入", "Input")):
+                    return nm
+            if self.client_type == "3x" and self.root is not None:
+                if hasattr(self.root, "TextControl"):
+                    try:
+                        hdr = self.root.TextControl(searchDepth=30, AutomationId="chat_header")
+                        if hdr is not None and hdr.Exists(0.2):
+                            hnm = (getattr(hdr, "Name", None) or "").strip()
+                            if hnm:
+                                return hnm
+                    except Exception:
+                        pass
+                wl, wt, wr, wb = self._window_rect()
+                ww, wh = wr - wl, wb - wt
+                skip_names = {"微信", "通讯录", "收藏", "聊天文件", "朋友圈", "搜索", "Search", "输入", "聊天信息", "更多", "..."}
+                for ch in self._walk_controls(self.root, max_depth=10):
+                    try:
+                        ctype_nm = getattr(ch, "ControlTypeName", "")
+                        if ctype_nm not in ("TextControl", "ButtonControl"):
+                            continue
+                        nm = (getattr(ch, "Name", None) or "").strip()
+                        if not nm or nm in skip_names or nm.isdigit():
+                            continue
+                        r = getattr(ch, "BoundingRectangle", None)
+                        if r is not None and ww > 0 and wh > 0:
+                            if r.left >= wl + int(ww * 0.28) and wt <= r.top <= wt + int(wh * 0.20):
+                                return nm
+                    except Exception:
+                        continue
         except Exception:
             pass
         return None
 
-    # 搜索结果里属于「网络搜索」的入口行。点中它们会打开搜一搜面板
-    # （返回公众号文章），而不是打开会话。必须跳过。
-    NETWORK_ROW_HINTS = ("搜索网络结果", "搜一搜", "网络结果", "搜索文章", "查找")
+    def _is_network_view_active(self) -> bool:
+        cur = self.current_chat_name() or ""
+        if any(h in cur for h in ("搜一搜", "搜索网络结果")):
+            return True
+        if self.root is None:
+            return False
+        for cls in ("mmui::SearchContentPopover", "mmui::SearchContentView"):
+            try:
+                c = self.root.GroupControl(searchDepth=30, ClassName=cls)
+                if c is not None and c.Exists(0.15):
+                    return True
+            except Exception:
+                pass
+        return False
 
     def _panel_present(self) -> bool:
-        """当前是否盖着搜索浮层 / 搜一搜面板。
-
-        只在真的有时才按 Esc —— 无脑按 Esc 会把可用的搜索框一起收掉，
-        还会让微信重建渲染子窗口、把控件树弄没（实测）。
-        """
+        """当前是否盖着搜索下拉列表 / 搜一搜面板。"""
         try:
-            lst = self.root.ListControl(searchDepth=30, AutomationId="search_list")
-            if lst.Exists(0.2):
+            if self._search_list() is not None:
                 return True
             for cls in ("mmui::SearchContentPopover", "mmui::SearchContentView"):
                 c = self.root.GroupControl(searchDepth=30, ClassName=cls)
-                if c.Exists(0.2):
+                if c is not None and c.Exists(0.2):
                     return True
         except Exception:
             pass
@@ -912,327 +1506,39 @@ class SendEngine:
             try:
                 with self._lock():
                     self._reassert_foreground()
-                    auto.SendKeys("{Esc}", waitTime=0.2)
+                    auto.SendKeys("{Esc}", waitTime=0.15)
             except Exception:
                 pass
-            time.sleep(0.45)
+            time.sleep(0.25)
             if not self._panel_present():
                 return
 
     def _dismiss_popover(self) -> None:
-        """确保搜索浮层是干净的。
-
-        **搜索框已经可用时不要按 Esc** —— Esc 会把搜索框收起来，
-        导致后面 `_ensure_search_box()` 拿不到控件、直接判定失败
-        （实测就是这样：开局搜索框可用，一轮 open_chat 后变不可用）。
-        """
+        """确保搜索浮层干净，若搜索框缺失则切回聊天标签页（微信/聊天/Chats）。"""
         if self._search_box() is not None:
             return
         self._escape_panels(2)
         if self._search_box() is None:
-            # 可能停在通讯录/朋友圈等页面，切回「微信」标签页
-            try:
-                tab = self.root.ButtonControl(searchDepth=30, Name="微信")
-                if tab.Exists(0.4):
-                    with self._lock():
-                        self._reassert_foreground()
-                        tab.Click()
-                    time.sleep(1.0)
-            except Exception:
-                pass
+            if self._activate_chat_tab():
+                time.sleep(0.6)
         return
 
-    # -- 打开会话 ----------------------------------------------------------
-    def _search_row_split(self, lst):
-        """把搜索结果分成「聊天行」与「是否存在网络搜索入口」。
-
-        返回 (list[(name, control)], 是否有网络入口)。
-        """
-        chats, has_network = [], False
-        try:
-            items = lst.GetChildren()
-        except Exception:
-            return chats, has_network
-        for it in items:
-            try:
-                nm = (it.Name or "").strip()
-            except Exception:
-                continue
-            if not nm:
-                continue
-            if any(h in nm for h in self.NETWORK_ROW_HINTS):
-                has_network = True
-                continue
-            # 会话行会带换行分段（名称\n时间/预览），取首行做名称比较
-            chats.append((nm.split("\n")[0].strip(), it))
-        return chats, has_network
-
-    def _already_in_chat(self, kw: str, display: Optional[str],
-                         username: Optional[str] = None) -> bool:
-        """当前是否已经就在目标会话里。
-
-        为什么要单独判：**对「已经是当前会话」的列表项再点一次，微信不会
-        切回去**（实测点完校验反而失败）。连续给同一个群发多条时就会踩到，
-        所以先认一下，已经在就直接算打开成功。
-        若提供了 username 且上次打开的是另一个 username，绝不误判为已在目标会话
-        （防止两个重名联系人互相串台）。
-        """
-        uname = (username or "").strip()
-        last_u = getattr(self, "_last_opened_username", None)
-        if uname and last_u and last_u != uname:
-            return False
-        cur = self.current_chat_name()
-        if not cur:
-            return False
-        names = [n for n in (display, kw) if n]
-        cn = normalize_name(cur)
-        for n in names:
-            if n in cur or cur in n:
-                return True
-            nn = normalize_name(n)
-            if nn and cn and (nn == cn or (len(nn) >= 4 and (nn in cn or cn in nn))):
-                return True
-        return False
-
-    def open_chat(self, target: str, display: Optional[str] = None,
-                  username: Optional[str] = None,
-                  timeout: float = 12.0) -> Tuple[bool, str]:
-        """打开会话。返回 ``(ok, error_reason)``，不抛出未处理异常。
-
-        **只用显示名搜索，绝不用 wxid**：微信搜索框不认 wxid，
-        输入 wxid 只会命中「搜索网络结果」，点进去就是搜一搜面板
-        （公众号文章列表），而不是会话 —— 这正是实际踩到的 bug。
-
-        也不再用「回车进入」作为兜底：在搜索框里按回车同样会触发网络搜索。
-        """
-        try:
-            kw = (display or target or "").strip()
-            kw_clean = _ZERO_WIDTH_RE.sub("", kw).strip()
-            if not kw_clean:
-                self.last_open_error = "目标为空，无法打开会话"
-                return False, self.last_open_error
-
-            # 只有 wxid / 群 id / openim id、没有显示名时，无法在会话列表里按名字找
-            if kw_clean.endswith(("@chatroom", "@openim")) or kw_clean.startswith(("wxid_", "gh_")):
-                self.last_open_error = "只给了 id（%s），没有可用显示名" % kw_clean
-                return False, self.last_open_error
-
-            # 控件树可能在上一次操作后消失了（微信会重建渲染子窗口），先自愈（重试退避在锁外）
-            if not getattr(self, "_skip_ensure_alive", False):
-                self.ensure_alive()
-
-            if self.cancelled():
-                self.last_open_error = "已取消"
-                return False, self.last_open_error
-
-            uname = (username or "").strip() or None
-
-            # 锁纪律：子调用各自管理自己的短临界区（_click_session_item 的
-            # SetFocus/SendKeys/Click、_scroll_session_list 的翻页），
-            # 外层不再整段持锁 —— 整段持锁会把翻页+校验的几秒 sleep 全部
-            # 串行到第二个微信实例上。_verify_chat / _already_in_chat 是
-            # 只读轮询（Name/GetChildren），监控器不对其判违规。
-            ensure_window_visible(self.hwnd, lock=self._lock(), fast_if_visible=True)
-
-            # 已经就在这个会话里就别再点了（再点反而切不过去，见 _already_in_chat）
-            if self._already_in_chat(kw, display, username=uname):
-                if uname:
-                    self._last_opened_username = uname
-                self.last_open_error = None
-                return True, ""
-
-            # 清掉可能遮挡会话列表的搜索浮层（没有浮层时不会按 Esc）
-            self._escape_panels(2)
-
-            # 1) 会话列表里直接命中（唯一可靠路径，见下方说明）
-            clicked = self._click_session_item(kw, username=uname)
-            if clicked:
-                if self._verify_chat(kw, display, timeout):
-                    self._last_opened_username = uname
-                    self.last_open_error = None
-                    return True, ""
-                self._last_opened_username = None
-                self.last_open_error = "点中了「%s」，但会话没有切换过去" % kw
-                return False, self.last_open_error
-
-            # 2) 不再走搜索浮层。
-            #    微信 4.2.0.11 实测：点搜索结果行打开的是「搜一搜 / 视频号」面板
-            #    （一屏公众号文章），不是会话切换；Invoke、选中、回车同样
-            #    都切不过去。硬点只会把界面搞乱、还留下一个无关面板。
-            #    所以打开会话**只走会话列表** —— 它包含全部会话（按最近排序），
-            #    配合 PageDown 翻页足以覆盖目标。
-            self.last_open_error = getattr(self, "last_session_error", None) or (
-                "会话列表里没找到「%s」。请先在微信里手动打开一次该群，"
-                "或把它置顶，让它出现在列表靠前的位置。" % kw)
-            return False, self.last_open_error
-        except Exception as exc:
-            self.last_open_error = str(exc) or "打开会话异常"
-            return False, self.last_open_error
-
-    def _pick_best_row(self, chats, display: str, key: str):
-        """从搜索结果里挑出与目标最匹配的一行；不确定时返回 None。
-
-        **宁可失败也不点错** —— 点错群的代价是把消息发到别人的群里。
-        所以：归一化后完全相同 → 直接选；否则取相似度最高且明显领先的一行；
-        若有两行分数接近（典型的「一堆相似群名」），放弃。
-        """
-        dn = normalize_name(display)
-        scored = []
-        for nm, it in chats:
-            rn = normalize_name(nm)
-            if not rn:
-                continue
-            if dn and rn == dn:
-                score = 1.0
-            elif dn and (dn in rn or rn in dn):
-                score = 0.92
-            else:
-                score = difflib.SequenceMatcher(None, dn or key, rn).ratio()
-            scored.append((score, nm, it))
-
-        if not scored:
-            return None
-        scored.sort(key=lambda x: -x[0])
-        best = scored[0]
-        if best[0] < 0.60:
-            return None
-        if len(scored) > 1 and (best[0] - scored[1][0]) < 0.06:
-            return None
-        return best[2]
-
+    # -- 原生搜索与打开会话 ------------------------------------------------
     @staticmethod
-    def _session_snapshot(lst) -> Optional[List[Tuple[str, str]]]:
-        """抓取会话列表当前可见子项的 (AutomationId, Name) 快照，用于判断翻页是否生效。"""
-        try:
-            return [
-                (getattr(c, "AutomationId", "") or "", getattr(c, "Name", "") or "")
-                for c in (lst.GetChildren() or [])
-            ]
-        except Exception:
-            return None
-
-    def _focus_session_list(self, lst, lock: Any = None, prefer_child: bool = False) -> bool:
-        """确保键盘焦点真正落到会话列表上，避免 Home/PageDown 发进聊天输入框。"""
-        child = None
-        if prefer_child:
-            try:
-                children = lst.GetChildren() or []
-                if children:
-                    child = children[-1]
-            except Exception:
-                child = None
-        with _resolve_lock(lock):
-            self._reassert_foreground()
-            if child is not None and hasattr(child, "SetFocus"):
-                try:
-                    child.SetFocus()
-                    return True
-                except Exception:
-                    pass
-            try:
-                lst.SetFocus()
-                return True
-            except Exception:
-                pass
-            if not prefer_child:
-                try:
-                    children = lst.GetChildren() or []
-                    if children and hasattr(children[0], "SetFocus"):
-                        children[0].SetFocus()
-                        return True
-                except Exception:
-                    pass
-        return False
-
-    def _send_key_to_session_list(self, lst, key: str, lock: Any = None,
-                                  prefer_child: bool = False,
-                                  focus_wait: float = 0.15,
-                                  after_wait: float = 0.7) -> bool:
-        if not self._focus_session_list(lst, lock=lock, prefer_child=prefer_child):
+    def _is_id_suffix(val: str) -> bool:
+        """判断字符串是否像微信内部账号 ID（wxid_ / gh_ / @chatroom / @openim / filehelper）。"""
+        s = (val or "").strip()
+        if not s:
             return False
-        time.sleep(focus_wait)
-        with _resolve_lock(lock):
-            self._reassert_foreground()
-            try:
-                auto.SendKeys(key, waitTime=0.1)
-            except Exception:
-                return False
-        time.sleep(after_wait)
-        return True
-
-    def _wheel_scroll_session_list(self, lst, lock: Any = None) -> bool:
-        """把鼠标移到会话列表中心再滚轮向下翻页，作为 PageDown 失焦时的兜底。"""
-        try:
-            rect = getattr(lst, "BoundingRectangle", None)
-            if rect is None:
-                return False
-            cx = int((rect.left + rect.right) / 2)
-            cy = int((rect.top + rect.bottom) / 2)
-            if cx <= 0 or cy <= 0:
-                return False
-        except Exception:
-            return False
-        with _resolve_lock(lock):
-            self._reassert_foreground()
-            try:
-                if hasattr(auto, "SetCursorPos"):
-                    auto.SetCursorPos(cx, cy)
-                if hasattr(auto, "WheelDown"):
-                    auto.WheelDown(5, waitTime=0.1)
-                    return True
-            except Exception:
-                return False
-        return False
-
-    def _scroll_session_list(self, lst, lock: Any = None) -> bool:
-        """把会话列表往下翻一屏（返回是否翻动了）。
-
-        实测（微信 4.2.0.11）：
-          * 会话列表**不提供 ScrollPattern**（`GetScrollPattern()` 返回 None）；
-          * 滚轮在未把鼠标移到列表上时不可靠；
-          * **列表获焦后按 PageDown 可以稳定翻页**，但偶发失焦或渲染慢时单次
-            PageDown 可能未翻动，因此这里加入「延迟复查 + 子项聚焦重试 + 定位滚轮兜底」，
-            避免单次丢键直接误判为到底而提前结束扫描。
-        """
-        before = self._session_snapshot(lst)
-        if not self._send_key_to_session_list(
-            lst, "{PageDown}", lock=lock, prefer_child=False,
-            focus_wait=0.2, after_wait=0.7
-        ):
-            return False
-        if before is None:
-            return True
-        after = self._session_snapshot(lst)
-        if after is not None and after != before:
-            return True
-
-        # 1) 等一下再查，防止 Qt 虚拟列表渲染略慢于 0.7s
-        time.sleep(0.3)
-        after = self._session_snapshot(lst)
-        if after is not None and after != before:
-            return True
-
-        # 2) 用子项 SetFocus 抢回键盘焦点后再按一次 PageDown
-        if self._send_key_to_session_list(
-            lst, "{PageDown}", lock=lock, prefer_child=True,
-            focus_wait=0.15, after_wait=0.7
-        ):
-            after = self._session_snapshot(lst)
-            if after is not None and after != before:
-                return True
-
-        # 3) 定位到列表中心后滚轮兜底
-        if self._wheel_scroll_session_list(lst, lock=lock):
-            time.sleep(0.6)
-            after = self._session_snapshot(lst)
-            if after is not None and after != before:
-                return True
-
-        return False
+        return (
+            s.startswith(("wxid_", "gh_"))
+            or s.endswith(("@chatroom", "@openim"))
+            or s == "filehelper"
+        )
 
     @staticmethod
     def _extract_item_names(it) -> List[str]:
-        """提取会话列表项的候选显示名（兼容置顶前缀行或名称在子控件中的情况）。"""
+        """提取列表项的候选显示名（兼容置顶前缀行或名称在子控件中的情况）。"""
         raw_name = (getattr(it, "Name", None) or "").strip()
         if raw_name:
             lines = [ln.strip() for ln in raw_name.splitlines() if ln.strip()]
@@ -1252,245 +1558,598 @@ class SendEngine:
                 pass
         return names
 
-    @classmethod
-    def _match_session_name(cls, it, target: str, want: str) -> bool:
-        """按显示名匹配会话项（支持短名称归一化）。"""
-        for name in cls._extract_item_names(it):
-            if name == target:
-                return True
-            if want and normalize_name(name) == want:
-                return True
-        return False
+    def _collect_search_candidates(self, lst) -> Tuple[List[Tuple[Any, str, str, str]], bool]:
+        """从搜索下拉列表提取本地候选行，遇到网络搜索/聊天记录分段立即截断。
 
-    @staticmethod
-    def _is_id_suffix(val: str) -> bool:
-        """判断字符串是否像微信内部账号 ID（wxid_ / gh_ / @chatroom / @openim / filehelper）。"""
-        s = (val or "").strip()
-        if not s:
-            return False
-        return (
-            s.startswith(("wxid_", "gh_"))
-            or s.endswith(("@chatroom", "@openim"))
-            or s == "filehelper"
-        )
+        返回 ``(candidates, saw_out_of_scope)``，每项为
+        ``(ctrl, raw_name, clean_title, item_username)``。
+        """
+        candidates: List[Tuple[Any, str, str, str]] = []
+        saw_out_of_scope = False
+        try:
+            items = lst.GetChildren() or []
+        except Exception:
+            return candidates, saw_out_of_scope
 
-    @classmethod
-    def _match_session_item(cls, it, target: str, want: str, uname: str) -> bool:
-        """判断单个会话列表项是否匹配目标（提供 uname 时严格校验 AutomationId）。"""
-        aid = getattr(it, "AutomationId", None) or ""
+        for it in items:
+            try:
+                raw_name = (getattr(it, "Name", None) or "").strip()
+                if not raw_name and hasattr(it, "GetChildren"):
+                    child_names = []
+                    for ch in (it.GetChildren() or []):
+                        cn = (getattr(ch, "Name", None) or "").strip()
+                        if cn:
+                            child_names.append(cn)
+                    raw_name = "\n".join(child_names).strip()
+            except Exception:
+                continue
+            if not raw_name:
+                continue
+
+            names_cand = self._extract_item_names(it)
+            first_line = names_cand[0] if names_cand else raw_name.splitlines()[0].strip()
+
+            # 硬截断：碰到「聊天记录」「搜索网络结果」「搜一搜」等外部区块立即停止
+            if any(h in raw_name or h in first_line for h in self.STOP_SECTION_HINTS):
+                saw_out_of_scope = True
+                break
+
+            aid = (getattr(it, "AutomationId", None) or "").strip()
+            if aid.startswith("search_item_"):
+                item_username = aid[len("search_item_"):].strip()
+            elif aid.startswith("session_item_"):
+                item_username = aid[len("session_item_"):].strip()
+            else:
+                item_username = ""
+
+            # 跳过纯分组头（无 item_username 且匹配已知分组标签）
+            if not item_username and first_line in self.SKIP_SECTION_HEADERS:
+                continue
+
+            clean_title = _strip_chat_suffixes(first_line, strip_member_count=True)
+            candidates.append((it, raw_name, clean_title, item_username))
+
+        return candidates, saw_out_of_scope
+
+    def _rank_search_candidates(
+        self,
+        candidates: List[Tuple[Any, str, str, str]],
+        kw: str,
+        display: Optional[str],
+        uname: Optional[str],
+        queries: List[str],
+        query_used: str,
+    ) -> List[Tuple[int, Tuple[Any, str, str, str]]]:
+        """按 Tier 1 (wxid精确) -> Tier 2 (标题精确/成员数剥离) -> Tier 3 (渐进关键词核心匹配) 筛选候选。
+
+        返回 ``[(local_idx, candidate_tuple), ...]``。
+        """
+        if not candidates:
+            return []
+        target_names = [t for t in (display, kw) if t]
+        primary = _strip_chat_suffixes(display or kw, strip_member_count=True)
+        primary_norm = normalize_name(primary)
+        has_any_id_aid = any(self._is_id_suffix(c[3]) for c in candidates)
+
+        # Tier 1: 精确内部 ID 匹配
         if uname:
-            return aid == ("session_item_%s" % uname)
-        if aid == ("session_item_%s" % target):
-            return True
-        return cls._match_session_name(it, target, want)
+            for idx, cand in enumerate(candidates):
+                item_u = cand[3]
+                if self._is_id_suffix(item_u) and item_u == uname:
+                    return [(idx, cand)]
+            # 若列表已暴露真实 wxid/@chatroom 后缀但无一等于 uname，绝不误点重名行
+            if has_any_id_aid:
+                return []
 
-    def _click_item_control(self, it, lock: Any) -> bool:
-        """点击命中的会话项（主通道 Click，Invoke 仅作兜底）。"""
-        clicked = False
+        # Tier 2: 精确标题匹配（含成员数后缀 (3)/(4) 剥离与归一化）
+        tier2: List[Tuple[int, int, Tuple[Any, str, str, str]]] = []
+        for idx, cand in enumerate(candidates):
+            first_line = (self._extract_item_names(cand[0]) or [cand[2]])[0]
+            q_score = _titles_match(first_line, target_names)
+            if q_score <= 0 and cand[2]:
+                q_score = _titles_match(cand[2], target_names)
+            if q_score > 0:
+                tier2.append((q_score, idx, cand))
+        if tier2:
+            tier2.sort(key=lambda x: (-x[0], x[1]))
+            if not uname:
+                return [(tier2[0][1], tier2[0][2])]
+            return [(idx, cand) for _s, idx, cand in tier2]
+
+        # Tier 3: 渐进短关键词回退匹配（仅当 Tier 1/2 均空且使用了短关键词时；严禁误选不相关重名群）
+        if query_used != (queries[0] if queries else "") and primary_norm:
+            key_tokens = [
+                normalize_name(k)
+                for k in queries[1:]
+                if normalize_name(k) and len(normalize_name(k)) >= 2
+            ]
+            tier3: List[Tuple[int, Tuple[Any, str, str, str]]] = []
+            for idx, cand in enumerate(candidates):
+                cn = normalize_name(cand[2])
+                if not cn:
+                    continue
+                if cn == primary_norm:
+                    tier3.append((idx, cand))
+                    continue
+                # 仅允许截断长群名（cand 为 primary 前缀且 >= 4 字）或同时包含全部关键实义词
+                trimmed = cand[2].rstrip(".").rstrip("…").strip()
+                tn = normalize_name(trimmed)
+                if tn and len(tn) >= 4 and primary_norm.startswith(tn):
+                    tier3.append((idx, cand))
+                    continue
+                if key_tokens and all(kt in cn for kt in key_tokens):
+                    tier3.append((idx, cand))
+            if tier3 and (not uname or not has_any_id_aid):
+                return tier3 if uname else [tier3[0]]
+
+        return []
+
+    def _already_in_chat(self, kw: str, display: Optional[str],
+                         username: Optional[str] = None) -> bool:
+        """当前是否已经就在目标会话里（含成员数后缀剥离与重名 username 隔离）。"""
+        uname = (username or "").strip()
+        last_u = getattr(self, "_last_opened_username", None)
+        # 指定了 username 时，必须确知上次打开的就是它；全新引擎（last_u 为空）
+        # 无法分辨当前打开的是哪个同名群，宁可重新搜索也不能误判已在目标会话。
+        if uname and last_u != uname:
+            return False
+        cur = self.current_chat_name()
+        if not cur or self._is_network_view_active():
+            return False
+        names = [n for n in (display, kw) if n]
+        # 仅接受精确/剥离成员数后的精确/归一化相等，禁止子串模糊匹配
+        # （「山西旅游」≠「山西旅游群」、「测试群(2)」≠「测试群(1)」）。
+        return _titles_match(cur, names) > 0
+
+    def _read_search_edit_text(self, box: Any) -> Optional[str]:
+        if box is None or not hasattr(box, "GetValuePattern"):
+            return None
+        try:
+            vp = box.GetValuePattern()
+            if vp is not None:
+                val = getattr(vp, "Value", None)
+                return str(val) if val is not None else ""
+        except Exception:
+            pass
+        return None
+
+    def _enter_search_query(self, box: Any, query: str) -> Tuple[bool, Optional[int], bool]:
+        """原子清空并写入搜索词。返回 ``(entered, clip_seq, used_clipboard)``。"""
+        lock = self._lock()
+        clip_seq: Optional[int] = None
+        used_clipboard = False
+        vp_ok = False
+        entered = False
+
         with lock:
             self._reassert_foreground()
-            try:
-                it.Click()
-                clicked = True
-            except Exception:
+            if box is not None:
+                _click_control(box, hwnd=self.hwnd)
+            else:
                 try:
-                    it.GetInvokePattern().Invoke()
-                    clicked = True
+                    auto.SendKeys("{Ctrl}f", waitTime=0.1)
                 except Exception:
-                    clicked = False
-        time.sleep(1.2)
-        return clicked
-
-    def _click_session_item(self, target: str, max_scroll: int = 1200,
-                            username: Optional[str] = None) -> bool:
-        """在会话列表里找目标并点开。
-
-        会话列表只渲染可见行（虚拟滚动），目标可能在可见区之外，
-        所以必须翻页找。翻页用键盘 PageDown（见 `_scroll_session_list`）。
-        max_scroll 对齐 get_sessions(limit=10000)，翻到底会自动停下。
-        提供 username 时优先匹配 AutomationId == session_item_<username>，
-        避免重名联系人点错会话。
-        """
-        lst = self._session_list()
-        if lst is None and self.root is not None:
-            # 可能停在通讯录/收藏等页面，切回「微信」标签页再取一次
+                    pass
             try:
-                tab = self.root.ButtonControl(searchDepth=30, Name="微信")
-                if tab is not None and tab.Exists(0.4):
-                    with self._lock():
-                        self._reassert_foreground()
-                        tab.Click()
-                    time.sleep(0.8)
-                    lst = self._session_list()
+                auto.SendKeys("{Ctrl}a{BackSpace}", waitTime=0.03)
             except Exception:
                 pass
-        if lst is None:
-            self.last_session_error = "会话列表不可用（控件树可能没实体化）"
-            return False
-        want = normalize_name(target)
-        uname = (username or "").strip()
-        scanned = 0
-        scrolled = 0
-        lock = self._lock()
 
-        def _page_uses_display_aid(items_list, req_uname: str) -> bool:
-            """微信 4.2.x 的 AutomationId 往往是 session_item_<显示名> 而非 wxid/@chatroom。
-            若当前页已有 >=3 个 session_item_* 且后缀全不是内部 ID，说明本版本用显示名作 aid。
-            """
-            if not self._is_id_suffix(req_uname):
-                return False
-            s_aids = []
-            for item in (items_list or []):
-                a = getattr(item, "AutomationId", None) or ""
-                if a.startswith("session_item_"):
-                    s_aids.append(a[len("session_item_"):])
-            return len(s_aids) >= 3 and not any(self._is_id_suffix(suf) for suf in s_aids)
-
-        # 快路径：若目标已经在当前可见列表项中，直接点开，省去 Home 滚顶等待
-        try:
-            visible_items = lst.GetChildren() or []
-            fast_uname = "" if _page_uses_display_aid(visible_items, uname) else uname
-            for it in visible_items:
+            if box is not None and hasattr(box, "GetValuePattern"):
                 try:
-                    if self._match_session_item(it, target, want, fast_uname):
-                        return self._click_item_control(it, lock)
+                    vp = box.GetValuePattern()
+                    if vp is not None:
+                        vp.SetValue(query)
+                        readback = getattr(vp, "Value", None)
+                        if readback == query:
+                            vp_ok = True
+                            entered = True
                 except Exception:
-                    continue
+                    vp_ok = False
+
+            if not vp_ok:
+                try:
+                    import clipboard as CB
+                except Exception:
+                    CB = None
+                clip_ok = False
+                if CB is not None and hasattr(CB, "set_text"):
+                    clip_res = CB.set_text(query, lock=lock)
+                    if isinstance(clip_res, tuple):
+                        clip_ok = bool(clip_res[0])
+                        clip_seq = clip_res[1] if len(clip_res) > 1 else None
+                    elif isinstance(clip_res, bool):
+                        clip_ok = clip_res
+                        clip_seq = CB.current_seq() if clip_ok and hasattr(CB, "current_seq") else None
+                    else:
+                        clip_ok = bool(clip_res)
+                        clip_seq = clip_res if isinstance(clip_res, int) else (
+                            CB.current_seq() if clip_ok and hasattr(CB, "current_seq") else None
+                        )
+                if clip_ok:
+                    used_clipboard = True
+                    try:
+                        auto.SendKeys("{Ctrl}v", waitTime=0.05)
+                        entered = True
+                    except Exception:
+                        entered = False
+                else:
+                    try:
+                        auto.SendKeys(query, waitTime=0.05)
+                        entered = True
+                    except Exception:
+                        entered = False
+
+        # 锁外等待剪贴板粘贴生效后再安全清理（绝不在锁内粘贴后立刻 EmptyClipboard）
+        if used_clipboard and clip_seq is not None:
+            wait_end = time.monotonic() + 0.25
+            while time.monotonic() < wait_end:
+                rb = self._read_search_edit_text(box)
+                if rb == query or self._search_list() is not None:
+                    break
+                time.sleep(0.05)
+            try:
+                import clipboard as CB
+                if hasattr(CB, "clear_if_owner"):
+                    CB.clear_if_owner(clip_seq, lock=lock)
+            except Exception:
+                pass
+
+        return entered, clip_seq, used_clipboard
+
+    def _cleanup_search_ui(self) -> None:
+        """离开失败搜索前清空搜索框并 Esc 收起下拉面板。"""
+        try:
+            box = self._search_box(min_width=1)
+            panel = self._panel_present()
+            if box is None and not panel:
+                return
+            with self._lock():
+                self._reassert_foreground()
+                if box is not None:
+                    _click_control(box, hwnd=self.hwnd)
+                try:
+                    auto.SendKeys("{Ctrl}a{BackSpace}", waitTime=0.03)
+                except Exception:
+                    pass
+                try:
+                    auto.SendKeys("{Esc}", waitTime=0.12)
+                except Exception:
+                    pass
+            time.sleep(0.15)
+            if self._panel_present():
+                with self._lock():
+                    self._reassert_foreground()
+                    try:
+                        auto.SendKeys("{Esc}", waitTime=0.12)
+                    except Exception:
+                        pass
         except Exception:
             pass
 
-        def _scroll_to_top() -> None:
-            # 先把列表回到顶部再往下找。
-            # 打开会话会让它跳到列表最前，所以每次查找都必须从头开始，
-            # 否则会从上次翻到的位置继续，把靠前的目标漏掉。
-            # 若 lst.SetFocus() 未能从输入框抢回焦点，再用子项聚焦兜底发一次 {Home}。
-            before_home = self._session_snapshot(lst)
-            self._send_key_to_session_list(
-                lst, "{Home}", lock=lock, prefer_child=False,
-                focus_wait=0.15, after_wait=0.5
-            )
-            after_home = self._session_snapshot(lst)
-            if before_home is not None and after_home == before_home:
-                self._send_key_to_session_list(
-                    lst, "{Home}", lock=lock, prefer_child=True,
-                    focus_wait=0.15, after_wait=0.4
-                )
+    def _activate_search_candidate(
+        self,
+        ctrl: Any,
+        local_idx: int,
+        kw: str,
+        display: Optional[str],
+        item_username: str,
+        uname: Optional[str],
+    ) -> Tuple[bool, bool]:
+        """点击并校验候选结果。返回 ``(verified, did_attempt)``。"""
+        lock = self._lock()
+        clicked = False
+        with lock:
+            self._reassert_foreground()
+            clicked = _click_control(ctrl, hwnd=self.hwnd)
+        if clicked and self._verify_chat(kw, display, timeout=1.5):
+            return True, True
 
-        def _scan_pass(use_uname: str) -> Tuple[bool, int, int, int, int, int, List[str]]:
-            p_scanned = 0
-            p_scrolled = 0
-            p_aid_count = 0
-            p_id_aid_count = 0
-            p_name_hits = 0
-            p_sample_aids: List[str] = []
-            _scroll_to_top()
-            for _round in range(max_scroll + 1):
-                if self.cancelled():
-                    self.last_session_error = "已取消"
-                    return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits, p_sample_aids
+        # 兜底 1：InvokePattern
+        invoked = False
+        if hasattr(ctrl, "GetInvokePattern"):
+            with lock:
+                self._reassert_foreground()
                 try:
-                    items = lst.GetChildren()
+                    inv = ctrl.GetInvokePattern()
+                    if inv is not None:
+                        inv.Invoke()
+                        invoked = True
                 except Exception:
-                    self.last_session_error = "读取会话列表失败"
-                    return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits, p_sample_aids
-                p_scanned += len(items)
-                page_uname = (
-                    "" if (use_uname and p_id_aid_count == 0 and _page_uses_display_aid(items, use_uname))
-                    else use_uname
-                )
-                for it in items:
+                    invoked = False
+        if invoked and self._verify_chat(kw, display, timeout=1.0):
+            return True, True
+
+        # 兜底 2：已确认 UIA 列表项时的受控键盘选择（{Down}*(idx+1) + {Enter}）
+        if local_idx >= 0 and not self.cancelled():
+            with lock:
+                self._reassert_foreground()
+                try:
+                    auto.SendKeys(("{Down}" * (local_idx + 1)) + "{Enter}", waitTime=0.08)
+                except Exception:
+                    pass
+            if self._verify_chat(kw, display, timeout=1.2):
+                return True, True
+            if self._is_network_view_active():
+                with lock:
+                    self._reassert_foreground()
                     try:
-                        aid = getattr(it, "AutomationId", None) or ""
-                        if len(p_sample_aids) < 3 and aid:
-                            p_sample_aids.append(aid[:40])
-                        if aid.startswith("session_item_"):
-                            p_aid_count += 1
-                            if self._is_id_suffix(aid[len("session_item_"):]):
-                                p_id_aid_count += 1
-                        if use_uname and self._match_session_name(it, target, want):
-                            p_name_hits += 1
-                        if self._match_session_item(it, target, want, page_uname):
-                            return (
-                                self._click_item_control(it, lock),
-                                p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits, p_sample_aids,
-                            )
+                        auto.SendKeys("{Esc}", waitTime=0.1)
                     except Exception:
-                        continue
-                if not self._scroll_session_list(lst, lock=lock):
+                        pass
+
+        return False, bool(clicked or invoked or local_idx >= 0)
+
+    def open_chat(self, target: str, display: Optional[str] = None,
+                  username: Optional[str] = None,
+                  timeout: float = 12.0) -> Tuple[bool, str]:
+        """通过微信原生搜索打开目标会话。返回 ``(ok, error_reason)``，不抛未处理异常。"""
+        search_touched = False
+        try:
+            kw = (display or target or "").strip()
+            kw_clean = _ZERO_WIDTH_RE.sub("", kw).strip()
+            if not kw_clean:
+                self.last_open_reason = "search_invalid_target"
+                self.last_open_error = "目标为空，无法打开会话"
+                return False, self.last_open_error
+
+            if kw_clean.endswith(("@chatroom", "@openim")) or kw_clean.startswith(("wxid_", "gh_")):
+                self.last_open_reason = "search_id_without_display"
+                self.last_open_error = "只给了 id（%s），没有可用显示名" % kw_clean
+                return False, self.last_open_error
+
+            if not getattr(self, "_skip_ensure_alive", False):
+                self.ensure_alive()
+
+            if self.cancelled():
+                self.last_open_reason = "cancelled"
+                self.last_open_error = "已取消"
+                return False, self.last_open_error
+
+            uname = (username or "").strip() or None
+            deadline = time.monotonic() + max(3.0, float(timeout))
+            had_os_window = False
+            if win32gui is not None and hasattr(win32gui, "IsWindow"):
+                try:
+                    had_os_window = bool(win32gui.IsWindow(self.hwnd))
+                except Exception:
+                    had_os_window = False
+
+            ensure_window_visible(self.hwnd, lock=self._lock(), fast_if_visible=True)
+
+            # Step 0: 已在目标会话快路径
+            if self._already_in_chat(kw, display, username=uname):
+                if self._panel_present():
+                    self._escape_panels(2)
+                if uname:
+                    self._last_opened_username = uname
+                self.last_open_error = None
+                self.last_open_reason = None
+                return True, ""
+
+            if self.root is None:
+                self._last_opened_username = None
+                self.last_open_reason = "search_focus_lost"
+                self.last_open_error = "search_focus_lost: 控件树未就绪，无法打开「%s」" % kw
+                return False, self.last_open_reason
+
+            # Step 1: 生成渐进搜索词序列
+            queries = search_keys(target, display=display, max_keys=5)
+            if not queries:
+                self.last_open_reason = "search_invalid_target"
+                self.last_open_error = "目标为空，无法生成搜索词"
+                return False, self.last_open_error
+
+            # Step 2: 清理残余浮层并定位搜索框
+            self._dismiss_popover()
+            box = self._ensure_search_box(timeout=min(4.5, max(1.5, deadline - time.monotonic())))
+
+            saw_network_only = False
+            saw_focus_lost = False
+            saw_header_mismatch = False
+            saw_ambiguous_no_list = False
+
+            # Step 3 & 4: 逐词原子写入 + 锁外轮询 + 候选消歧与点击校验
+            for q_idx, q in enumerate(queries):
+                if self.cancelled():
+                    self.last_open_reason = "cancelled"
+                    self.last_open_error = "已取消"
+                    return False, self.last_open_error
+                if time.monotonic() >= deadline:
                     break
-                p_scrolled += 1
-            return False, p_scrolled, p_scanned, p_aid_count, p_id_aid_count, p_name_hits, p_sample_aids
 
-        ok, scrolled, scanned, aid_count, id_aid_count, name_hits, sample_aids = _scan_pass(uname)
-        if ok:
-            return True
-        if self.cancelled() or self.last_session_error in ("已取消", "读取会话列表失败"):
-            return False
+                if box is None or not box.Exists(0.15):
+                    box = self._ensure_search_box(timeout=min(2.0, max(0.5, deadline - time.monotonic())))
+                if box is None and q_idx > 0:
+                    saw_focus_lost = True
+                    continue
 
-        # 若整轮扫描均未出现内部 ID 形态的 session_item_*（包括完全无 aid 或 aid 为显示名），
-        # 且显示名曾命中目标，则回退按显示名精确点开，不破坏重名防护。
-        if uname and id_aid_count == 0 and name_hits > 0:
-            ok2, sc2, sn2, _, _, _, _ = _scan_pass("")
-            scrolled += sc2
-            scanned += sn2
-            if ok2:
-                return True
-            if self.cancelled() or self.last_session_error in ("已取消", "读取会话列表失败"):
-                return False
+                search_touched = True
+                entered, _clip_seq, _used_cb = self._enter_search_query(box, q)
+                if not entered:
+                    saw_focus_lost = True
+                    continue
 
-        wx_ver = detect_wechat_version() or "未知"
-        sample_str = ",".join(sample_aids) if sample_aids else "无"
-        self.last_session_error = (
-            "会话列表翻了 %d 屏、共扫过 %d 项（aid=%d, id_aid=%d, 微信=%s, 样本=%s），没找到「%s」"
-            % (scrolled, scanned, aid_count, id_aid_count, wx_ver, sample_str, target))
-        return False
+                # 锁外轮询搜索结果列表（稳定计数 2 次或命中后立即进入选择）
+                poll_end = min(deadline, time.monotonic() + 1.4)
+                candidates: List[Tuple[Any, str, str, str]] = []
+                out_of_scope = False
+                last_cnt = -1
+                stable_hits = 0
+                refocused_once = False
 
-    def _verify_chat(self, kw: str, display: Optional[str], timeout: float = 12.0) -> bool:
-        """校验当前会话是否为目标（防止重名发错）。
+                while time.monotonic() < poll_end and not self.cancelled():
+                    if had_os_window and win32gui is not None and hasattr(win32gui, "IsWindow"):
+                        try:
+                            if not win32gui.IsWindow(self.hwnd):
+                                break
+                        except Exception:
+                            pass
+                    lst = self._search_list()
+                    if lst is not None:
+                        candidates, out_of_scope = self._collect_search_candidates(lst)
+                        cur_cnt = len(candidates)
+                        if cur_cnt > 0:
+                            if cur_cnt == last_cnt:
+                                stable_hits += 1
+                            else:
+                                stable_hits = 1
+                            last_cnt = cur_cnt
+                            if stable_hits >= 2:
+                                break
+                        elif out_of_scope:
+                            # 只有网络结果/聊天记录，早停进入下一个渐进关键词
+                            break
+                    else:
+                        # 检查是否刚写入时焦点被抢导致搜索框仍空
+                        rb = self._read_search_edit_text(box)
+                        if not refocused_once and rb is not None and rb == "":
+                            refocused_once = True
+                            with self._lock():
+                                self._reassert_foreground()
+                                try:
+                                    auto.SendKeys("{Ctrl}f", waitTime=0.1)
+                                except Exception:
+                                    pass
+                            self._enter_search_query(box, q)
+                    time.sleep(0.12)
 
-        搜索关键词往往是「去掉符号后的短片段」（例如用「代博会浦飞出海」去找
-        群名「【代博会】浦飞出海&会计工厂1️⃣」），所以除了原文比较，
-        还要把两边都归一化后再比一次，否则命中了也认不出来。
-        """
-        names = [n for n in (kw, display) if n]
-        norms = [normalize_name(n) for n in names]
-        norms = [d for d in norms if d]
+                if not candidates:
+                    if out_of_scope:
+                        saw_network_only = True
+                        continue
+
+                    # 列表无任何子节点时的键盘兜底：仅限无重名歧义且完整首词
+                    if uname:
+                        saw_ambiguous_no_list = True
+                        continue
+                    if q_idx == 0 and len(q) >= 2 and time.monotonic() < deadline:
+                        rb = self._read_search_edit_text(box)
+                        if rb is None or rb == q:
+                            with self._lock():
+                                self._reassert_foreground()
+                                try:
+                                    auto.SendKeys("{Down}{Enter}", waitTime=0.08)
+                                except Exception:
+                                    pass
+                            if self._verify_chat(kw, display, timeout=min(1.2, max(0.3, deadline - time.monotonic()))):
+                                self._last_opened_username = None
+                                if self._panel_present():
+                                    self._escape_panels(2)
+                                self.last_open_error = None
+                                self.last_open_reason = None
+                                search_touched = False
+                                return True, ""
+                            # 键盘兜底打开错误页面或搜一搜，按 Esc 退回
+                            with self._lock():
+                                self._reassert_foreground()
+                                try:
+                                    auto.SendKeys("{Esc}", waitTime=0.1)
+                                except Exception:
+                                    pass
+                            saw_header_mismatch = True
+                    continue
+
+                ranked = self._rank_search_candidates(
+                    candidates, kw=kw, display=display, uname=uname,
+                    queries=queries, query_used=q,
+                )
+                if not ranked:
+                    continue
+
+                for local_idx, (ctrl, _raw_nm, _clean_title, item_u) in ranked:
+                    if self.cancelled() or time.monotonic() >= deadline:
+                        break
+                    verified, did_attempt = self._activate_search_candidate(
+                        ctrl=ctrl,
+                        local_idx=local_idx,
+                        kw=kw,
+                        display=display,
+                        item_username=item_u,
+                        uname=uname,
+                    )
+                    if verified:
+                        self._last_opened_username = uname or (
+                            item_u if self._is_id_suffix(item_u) else None
+                        )
+                        if self._panel_present():
+                            self._escape_panels(2)
+                        self.last_open_error = None
+                        self.last_open_reason = None
+                        search_touched = False
+                        return True, ""
+                    if did_attempt:
+                        saw_header_mismatch = True
+
+            # Step 5: 失败统一清理搜索框并给出明确诊断 token
+            if search_touched:
+                self._cleanup_search_ui()
+                search_touched = False
+
+            if self.cancelled():
+                reason = "cancelled"
+            elif saw_ambiguous_no_list:
+                reason = "search_ambiguous_no_list"
+            elif saw_header_mismatch:
+                reason = "search_header_mismatch"
+            elif saw_network_only:
+                reason = "search_network_only"
+            elif box is None or saw_focus_lost:
+                reason = "search_focus_lost"
+            elif time.monotonic() >= deadline:
+                reason = "search_timeout"
+            else:
+                reason = "search_not_found"
+
+            self._last_opened_username = None
+            self.last_open_reason = reason
+            self.last_open_error = "%s: 未找到「%s」" % (reason, kw)
+            return False, reason
+        except Exception as exc:
+            if search_touched:
+                self._cleanup_search_ui()
+            self.last_open_reason = "search_error"
+            self.last_open_error = str(exc) or "打开会话异常"
+            return False, self.last_open_error
+
+    def _verify_chat(self, kw: str, display: Optional[str] = None, timeout: float = 12.0) -> bool:
+        """校验当前会话是否为目标（自动剥离语音输入尾注与群成员数 (3)/(4)）。"""
+        names = [n for n in (display, kw) if n]
         deadline = time.time() + timeout
         while time.time() < deadline:
             cur = self.current_chat_name()
-            if cur:
-                for n in names:
-                    if n in cur or cur in n:
-                        return True
-                cn = normalize_name(cur)
-                if cn:
-                    for d in norms:
-                        if d == cn:
-                            return True
-                        # 片段匹配要求至少 4 个字，避免过短关键词误判
-                        if len(d) >= 4 and (d in cn or cn in d):
-                            return True
-            time.sleep(0.4)
+            if cur and not self._is_network_view_active():
+                # 仅精确/归一化相等；禁止子串模糊匹配与目标成员数后缀被误剥离
+                if _titles_match(cur, names) > 0:
+                    return True
+            if self.cancelled():
+                return False
+            time.sleep(0.25)
         return False
 
     # -- 发送 --------------------------------------------------------------
     def _send_button(self):
-        """定位发送按钮。
-
-        注意：该按钮（mmui::XOutlineButton, Name='发送'）只在输入框有内容时
-        才会被渲染出来，因此必须在写入文本之后再查找。
-        """
+        """定位发送按钮（兼容 4.x mmui::XOutlineButton 与 3.x 发送(S)/发送）。"""
         if self.root is None:
             return None
+        if self.client_type == "3x":
+            for nm in ("发送(S)", "发送"):
+                try:
+                    btn = self.root.ButtonControl(searchDepth=30, Name=nm)
+                    if btn is not None and btn.Exists(0.3):
+                        return btn
+                except Exception:
+                    continue
+            return None
         iv = self.root.GroupControl(searchDepth=30, ClassName="mmui::ChatInputView")
-        if not iv.Exists(0.3):
+        if iv is None or not iv.Exists(0.3):
             return None
         btn = iv.ButtonControl(searchDepth=6, Name="发送")
-        if btn.Exists(0.4):
+        if btn is not None and btn.Exists(0.4):
             return btn
         # 退化：按类名找
         btn = iv.ButtonControl(searchDepth=6, ClassName="mmui::XOutlineButton")
-        return btn if btn.Exists(0.3) else None
+        return btn if btn is not None and btn.Exists(0.3) else None
 
     def send_text(self, text: str) -> bool:
         """写入输入框并触发发送。返回 True 表示已触发（不代表已落库）。
@@ -1505,14 +2164,13 @@ class SendEngine:
             raise RuntimeError("未找到输入框 chat_input_field")
         with lock:
             self._reassert_foreground()
-            try:
-                field.Click()
-            except Exception:
-                pass
+            _click_control(field, hwnd=self.hwnd)
         time.sleep(0.2)
 
         # 清空 + 写入（无睡眠间隔，同临界区原子完成，避免并发穿插）
         wrote = False
+        clip_seq: Optional[int] = None
+        used_clipboard = False
         with lock:
             self._reassert_foreground()
             try:
@@ -1528,12 +2186,48 @@ class SendEngine:
                 wrote = True
             except Exception:
                 try:
-                    field.SendKeys(text, waitTime=0.02)
-                    wrote = True
+                    import clipboard as CB
+                    clip_res = CB.set_text(text, lock=lock)
+                    if isinstance(clip_res, tuple):
+                        ok_clip = bool(clip_res[0])
+                        clip_seq = clip_res[1] if len(clip_res) > 1 else None
+                    elif isinstance(clip_res, bool):
+                        ok_clip = clip_res
+                        clip_seq = CB.current_seq() if ok_clip and hasattr(CB, "current_seq") else None
+                    else:
+                        ok_clip = bool(clip_res)
+                        clip_seq = clip_res if isinstance(clip_res, int) else (
+                            CB.current_seq() if ok_clip and hasattr(CB, "current_seq") else None
+                        )
+                    if ok_clip:
+                        used_clipboard = True
+                        field.SendKeys("{Ctrl}v", waitTime=0.05)
+                        wrote = True
                 except Exception:
                     wrote = False
+                if not wrote:
+                    try:
+                        field.SendKeys(text, waitTime=0.02)
+                        wrote = True
+                    except Exception:
+                        wrote = False
         if not wrote:
+            if used_clipboard and clip_seq is not None:
+                try:
+                    import clipboard as CB
+                    CB.clear_if_owner(clip_seq, lock=lock)
+                except Exception:
+                    pass
             return False
+
+        if used_clipboard and clip_seq is not None:
+            time.sleep(0.2)
+            try:
+                import clipboard as CB
+                if hasattr(CB, "clear_if_owner"):
+                    CB.clear_if_owner(clip_seq, lock=lock)
+            except Exception:
+                pass
 
         # 等待按钮渲染出来（锁外）
         time.sleep(0.6)
@@ -1545,11 +2239,7 @@ class SendEngine:
             clicked = False
             with lock:
                 self._reassert_foreground()
-                try:
-                    btn.Click()
-                    clicked = True
-                except Exception:
-                    pass
+                clicked = _click_control(btn, hwnd=self.hwnd)
             if clicked:
                 time.sleep(0.5)
                 if self.input_is_empty():
@@ -1599,8 +2289,11 @@ class SendEngine:
 
         纯素材发送没有文字可回读，只能按类型判断：发送后最近一条消息
         如果是「图片」或「文件/链接/卡片」，就认为发出去了。
+        3.x 或无本地 4.x SQLCipher4 库时直接返回 False，走 UI 清空校验。
         """
         if not username:
+            return False
+        if self.client_type == "3x" and getattr(self, "db", None) is None:
             return False
         try:
             db = self._get_db()
@@ -1629,25 +2322,38 @@ class SendEngine:
             f = self._input_field()
             if f is None:
                 return False
-            vp = f.GetValuePattern()
-            # uiautomation 的 ValuePattern 用 Value 属性
             try:
+                vp = f.GetValuePattern()
                 val = vp.Value
             except Exception:
-                val = ""
+                try:
+                    lp = f.GetLegacyIAccessiblePattern()
+                    val = lp.Value
+                except Exception:
+                    return False
             return not (val or "").strip()
         except Exception:
             return False
 
     def verify_in_db(self, username: Optional[str], text: str,
                      timeout: float = 8.0) -> bool:
-        """数据库回读校验：确认消息真的落库（绑定实例账号，不持有交互锁）。"""
+        """数据库回读校验：确认消息真的落库（绑定实例账号，不持有交互锁）。
+
+        3.x 或缺失 4.x SQLCipher4 库时立即回退返回 False，由调用方按输入框清空与会话头确认。
+        """
         if not username:
+            return False
+        if self.client_type == "3x" and getattr(self, "db", None) is None:
             return False
         probe = (text or "")[:16]
         if not probe:
             return False
         db = None
+        if getattr(self, "db", None) is None and not getattr(self, "account", None):
+            try:
+                db = self._get_db()
+            except Exception:
+                return False
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.cancelled():
@@ -1748,10 +2454,8 @@ class SendEngine:
         clicked = False
         with lock:
             self._reassert_foreground()
-            try:
-                btn.Click()
-                clicked = True
-            except Exception:
+            clicked = _click_control(btn, hwnd=self.hwnd)
+            if not clicked:
                 try:
                     btn.GetInvokePattern().Invoke()
                     clicked = True
@@ -1954,6 +2658,12 @@ def get_live_session_snapshot(hwnd: Optional[int] = None, lock: Any = None) -> D
             if root is None:
                 return {"available": False, "usernames": usernames, "names": names}
             lst = root.ListControl(searchDepth=30, AutomationId="session_list")
+            if (lst is None or not lst.Exists(0.3)) and _window_client_type(target_hwnd) == "3x":
+                for nm in ("会话", "会话列表", "Chats"):
+                    cand_lst = root.ListControl(searchDepth=30, Name=nm)
+                    if cand_lst is not None and cand_lst.Exists(0.3):
+                        lst = cand_lst
+                        break
             if lst is None or not lst.Exists(0.3):
                 return {"available": False, "usernames": usernames, "names": names}
             for it in (lst.GetChildren() or []):

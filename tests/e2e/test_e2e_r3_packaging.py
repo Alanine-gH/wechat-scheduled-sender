@@ -57,6 +57,19 @@ class TestR3Packaging(unittest.TestCase):
         self.assertEqual(extra_froms.get("temp/protected-backend"), "backend")
         self.assertEqual(extra_froms.get("frontend"), "frontend")
         self.assertEqual(extra_froms.get("vendor/python"), "python")
+        self.assertEqual(extra_froms.get("docs"), "docs")
+
+        docs_entries = [e for e in extra if isinstance(e, dict) and e.get("from") == "docs"]
+        self.assertEqual(len(docs_entries), 1)
+        docs_filter = docs_entries[0].get("filter") or []
+        self.assertIn("使用说明-给使用者.md", docs_filter)
+        for pat in docs_filter:
+            self.assertTrue(
+                str(pat).startswith("使用说明-给使用者."),
+                f"docs filter must only bundle 使用说明-给使用者.*, got {pat!r}",
+            )
+            self.assertNotIn("排查记录", str(pat))
+            self.assertNotIn("设计文档", str(pat))
 
     def test_r3_02_github_workflow_is_manual_dispatch_only(self) -> None:
         wf_path = os.path.join(REPO_ROOT, ".github", "workflows", "build-release.yml")
@@ -206,25 +219,36 @@ class TestR3Packaging(unittest.TestCase):
         "Set WCS_E2E_VERIFY_DIST=1 after M5 build to verify dist/ artifacts",
     )
     def test_r3_04_opt_in_dist_exe_and_unpacked_resources(self) -> None:
-        ver = os.environ.get("WCS_E2E_VERSION", "2.1.0").lstrip("vV")
+        ver = os.environ.get("WCS_E2E_VERSION", "2.3.0").lstrip("vV")
         exe_path = os.path.join(REPO_ROOT, "dist", f"WeChatSender-{ver}-x64.exe")
         self.assertTrue(os.path.isfile(exe_path), f"Missing built installer: {exe_path}")
         self.assertGreater(os.path.getsize(exe_path), 10 * 1024 * 1024)
 
-        unpacked_backend = os.path.join(REPO_ROOT, "dist", "win-unpacked", "resources", "backend")
+        unpacked_res = os.path.join(REPO_ROOT, "dist", "win-unpacked", "resources")
+        unpacked_backend = os.path.join(unpacked_res, "backend")
         if os.path.isdir(unpacked_backend):
             names = set(os.listdir(unpacked_backend))
             self.assertIn("core.bin", names)
             self.assertIn("_boot.pyc", names)
             self.assertFalse(any(n.endswith(".py") for n in names), f"Plaintext .py shipped: {names}")
-            self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, "dist", "win-unpacked", "resources", "tests")))
+            self.assertFalse(os.path.exists(os.path.join(unpacked_res, "tests")))
+            unpacked_docs = os.path.join(unpacked_res, "docs")
+            self.assertTrue(
+                os.path.isfile(os.path.join(unpacked_docs, "使用说明-给使用者.md")),
+                f"Missing bundled manual in {unpacked_docs}",
+            )
+            doc_names = os.listdir(unpacked_docs)
+            self.assertFalse(
+                any(("排查记录" in n or "设计文档" in n) for n in doc_names),
+                f"Internal docs must not be shipped: {doc_names}",
+            )
 
     @unittest.skipUnless(
         os.environ.get("WCS_E2E_VERIFY_RELEASE") == "1",
         "Set WCS_E2E_VERIFY_RELEASE=1 after M5 release to verify GitHub Release asset",
     )
     def test_r3_05_opt_in_github_release_contains_exe_asset(self) -> None:
-        ver = os.environ.get("WCS_E2E_VERSION", "2.1.0").lstrip("vV")
+        ver = os.environ.get("WCS_E2E_VERSION", "2.3.0").lstrip("vV")
         tag = f"v{ver}"
         cp = subprocess.run(
             ["gh", "release", "view", tag, "--json", "tagName,assets"],

@@ -418,6 +418,87 @@ class TestContactFindabilityAndValidation(unittest.TestCase):
             self.assertIn("普通好友", snap["names"])
 
 
+class _FakeRect:
+    def __init__(self, left=10, top=10, right=200, bottom=38):
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+
+
+class _FakeSearchItem:
+    ControlTypeName = "ListItemControl"
+
+    def __init__(self, aid: str, name: str, on_click=None):
+        self.AutomationId = aid
+        self.Name = name
+        self.clicked = 0
+        self._on_click = on_click
+
+    def Click(self):
+        self.clicked += 1
+        if self._on_click:
+            self._on_click(self)
+
+
+class _FakeSearchValuePattern:
+    def __init__(self, box):
+        self._box = box
+
+    @property
+    def Value(self):
+        return self._box.query
+
+    def SetValue(self, val: str):
+        self._box.query = str(val or "")
+        self._box.root.search_open = bool(self._box.query)
+        self._box.set_history.append(self._box.query)
+
+
+class _FakeSearchBox:
+    ControlTypeName = "EditControl"
+    AutomationId = "search_input"
+    ClassName = "mmui::XValidatorTextEdit"
+    Name = "搜索"
+
+    def __init__(self, root, width: int = 180):
+        self.root = root
+        self.query = ""
+        self.width = width
+        self.focused = False
+        self.set_history = []
+
+    @property
+    def BoundingRectangle(self):
+        return _FakeRect(20, 14, 20 + self.width, 40)
+
+    def Exists(self, _t=0.3):
+        return self.width >= 1
+
+    def Click(self):
+        self.focused = True
+
+    def GetValuePattern(self):
+        return _FakeSearchValuePattern(self)
+
+
+class _FakeSearchList:
+    ControlTypeName = "ListControl"
+    AutomationId = "search_list"
+
+    def __init__(self, root, resolver):
+        self.root = root
+        self._resolver = resolver
+
+    def Exists(self, _t=0.3):
+        return bool(self.root.search_open and self.root.search_box.query)
+
+    def GetChildren(self):
+        if not self.Exists():
+            return []
+        return list(self._resolver(self.root.search_box.query))
+
+
 class _FakeSessionItem:
     def __init__(self, aid: str, name: str):
         self.AutomationId = aid
@@ -443,23 +524,50 @@ class _FakeSessionList:
 
 
 class _FakeEdit:
-    def __init__(self, name: str):
+    def __init__(self, name: str, cls: str = "mmui::ChatInputField"):
         self.Name = name
+        self.ClassName = cls
 
     def Exists(self, _t=0.3):
         return True
 
 
+class _FakeNull:
+    def Exists(self, _t=0.3):
+        return False
+
+
 class _FakeRoot:
-    def __init__(self, session_list, chat_name="张三"):
+    def __init__(self, session_list=None, chat_name="", search_resolver=None, box_width: int = 180):
         self._session_list = session_list
         self.chat_name = chat_name
+        self.search_open = False
+        self.search_box = _FakeSearchBox(self, width=box_width)
+        self._search_list = _FakeSearchList(self, search_resolver or (lambda _q: []))
 
-    def ListControl(self, **_kw):
-        return self._session_list
+    def ListControl(self, AutomationId="", **_kw):
+        if AutomationId == "search_list":
+            return self._search_list
+        if AutomationId == "session_list":
+            return self._session_list or _FakeNull()
+        return _FakeNull()
 
-    def EditControl(self, **_kw):
-        return _FakeEdit(self.chat_name)
+    def EditControl(self, AutomationId="", ClassName="", Name="", **_kw):
+        if (
+            AutomationId in ("search_input", "search_field", "search_edit")
+            or ClassName == "mmui::XValidatorTextEdit"
+            or Name in ("搜索", "Search")
+        ):
+            return self.search_box
+        if ClassName == "mmui::ChatInputField":
+            return _FakeEdit(self.chat_name)
+        return _FakeNull()
+
+    def GroupControl(self, **_kw):
+        return _FakeNull()
+
+    def ButtonControl(self, **_kw):
+        return _FakeNull()
 
 
 class TestSenderOpenChatAndPlanner(unittest.TestCase):
@@ -468,11 +576,26 @@ class TestSenderOpenChatAndPlanner(unittest.TestCase):
         eng.hwnd = 12345
         eng.root = root
         eng.last_open_error = None
+        eng.last_open_reason = None
         eng.last_session_error = None
         eng._last_opened_username = None
         eng.should_stop = lambda: False
         eng.ensure_alive = lambda: True
         return eng
+
+    def _run_sendkeys_for_root(self, root, sent_keys: list):
+        def _fake_send_keys(keys, **_kw):
+            sent_keys.append(keys)
+            if "{Ctrl}f" in keys:
+                root.search_box.width = 180
+                root.search_box.focused = True
+                root.search_open = True
+            if "{Ctrl}a" in keys and "{BackSpace}" in keys:
+                root.search_box.query = ""
+            if "{Esc}" in keys:
+                root.search_open = False
+                root.search_box.query = ""
+        return _fake_send_keys
 
     def test_null_root_guards_and_unfindable_open_chat(self):
         eng = self._make_bare_engine(root=None)
@@ -508,82 +631,166 @@ class TestSenderOpenChatAndPlanner(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertIn("UIA 断开", err3)
 
-    def test_duplicate_name_clicks_exact_session_item_and_switches_sequentially(self):
-        it1 = _FakeSessionItem("session_item_wxid_dup1", "张三\n10:00")
-        it2 = _FakeSessionItem("session_item_wxid_dup2", "张三\n09:50")
-        lst = _FakeSessionList([it1, it2])
-        root = _FakeRoot(lst, chat_name="")
+    def test_native_search_duplicate_name_clicks_exact_search_item_and_switches_sequentially(self):
+        net_item = _FakeSearchItem("search_network_item", "搜索网络结果 张三")
+        it1 = _FakeSearchItem("search_item_wxid_dup1", "张三\n10:00", on_click=lambda _c: setattr(root, "chat_name", "张三"))
+        it2 = _FakeSearchItem("search_item_wxid_dup2", "张三\n09:50", on_click=lambda _c: setattr(root, "chat_name", "张三"))
+        root = _FakeRoot(search_resolver=lambda q: [it1, it2, net_item] if "张三" in q else [], chat_name="")
         eng = self._make_bare_engine(root=root)
+        sent_keys = []
 
-        with mock.patch.object(sender_mod.auto, "SendKeys"), mock.patch.object(sender_mod.time, "sleep"):
-            def _verify_side_effect(kw, display=None, timeout=12.0):
-                root.chat_name = "张三"
-                return True
+        with mock.patch.object(sender_mod.auto, "SendKeys", side_effect=self._run_sendkeys_for_root(root, sent_keys)), \
+             mock.patch.object(sender_mod.time, "sleep"):
+            # 1) 指定 dup2 时必须点中 search_item_wxid_dup2，绝不点 it1 或网络项
+            ok, err = eng.open_chat("张三", display="张三", username="wxid_dup2")
+            self.assertTrue(ok, err)
+            self.assertEqual(err, "")
+            self.assertEqual(it1.clicked, 0)
+            self.assertEqual(it2.clicked, 1)
+            self.assertEqual(net_item.clicked, 0)
+            self.assertEqual(eng._last_opened_username, "wxid_dup2")
+            self.assertNotIn("{Home}", sent_keys)
+            self.assertNotIn("{PageDown}", sent_keys)
 
-            with mock.patch.object(eng, "_verify_chat", side_effect=_verify_side_effect):
-                # 1) 指定 dup2 时必须点中 it2，绝不点 it1
-                ok, err = eng.open_chat("张三", display="张三", username="wxid_dup2")
-                self.assertTrue(ok)
-                self.assertEqual(err, "")
-                self.assertEqual(it1.clicked, 0)
-                self.assertEqual(it2.clicked, 1)
-                self.assertEqual(eng._last_opened_username, "wxid_dup2")
+            # 2) 连续给同名的 dup1 发送：虽然 current_chat_name() == "张三"，
+            # 但 _last_opened_username != "wxid_dup1"，不能跳过切换
+            self.assertFalse(eng._already_in_chat("张三", "张三", username="wxid_dup1"))
+            ok2, err2 = eng.open_chat("张三", display="张三", username="wxid_dup1")
+            self.assertTrue(ok2, err2)
+            self.assertEqual(it1.clicked, 1)
+            self.assertEqual(eng._last_opened_username, "wxid_dup1")
 
-                # 2) 连续给同名的 dup1 发送：虽然 current_chat_name() == "张三"，
-                # 但 _last_opened_username != "wxid_dup1"，不能跳过切换
-                self.assertFalse(eng._already_in_chat("张三", "张三", username="wxid_dup1"))
-                ok2, _ = eng.open_chat("张三", display="张三", username="wxid_dup1")
-                self.assertTrue(ok2)
-                self.assertEqual(it1.clicked, 1)
-                self.assertEqual(eng._last_opened_username, "wxid_dup1")
+            # 3) 若指定了不存在的 dup3，即使列表里有同名 search_item_wxid_dup1/2 也绝不误点
+            ok3, err3 = eng.open_chat("张三", display="张三", username="wxid_dup3", timeout=0.5)
+            self.assertFalse(ok3)
+            self.assertTrue(len(err3) > 0)
+            self.assertEqual(it1.clicked, 1)
+            self.assertEqual(it2.clicked, 1)
+            self.assertEqual(net_item.clicked, 0)
 
-                # 3) 若指定了不存在的 dup3，即使列表里有同名 session_item_wxid_dup1/2 也绝不误点
-                ok3, err3 = eng.open_chat("张三", display="张三", username="wxid_dup3")
-                self.assertFalse(ok3)
-                self.assertIn("张三", err3)
-                self.assertEqual(it1.clicked, 1)
-                self.assertEqual(it2.clicked, 1)
+            # 4) 若点击成功但聊天标题未切换过去（_verify_chat 失败），不得写入目标 username
+            it2_bad = _FakeSearchItem("search_item_wxid_dup2", "张三\n09:50", on_click=lambda _c: setattr(root, "chat_name", "其他群"))
+            root._search_list._resolver = lambda _q: [it2_bad]
+            root.chat_name = ""
+            ok4, err4 = eng.open_chat("张三", display="张三", username="wxid_dup2", timeout=0.5)
+            self.assertFalse(ok4)
+            self.assertEqual(err4, "search_header_mismatch")
+            self.assertIsNone(eng._last_opened_username)
 
-            # 4) 若点击成功但 _verify_chat 失败，不得提前写入目标 username
-            with mock.patch.object(eng, "_verify_chat", return_value=False):
-                ok4, err4 = eng.open_chat("张三", display="张三", username="wxid_dup2")
-                self.assertFalse(ok4)
-                self.assertIn("没有切换过去", err4)
-                self.assertIsNone(eng._last_opened_username)
-
-    def test_username_strict_rejects_empty_or_non_session_automation_id_homonym(self):
-        it_no_aid = _FakeSessionItem("", "张三\n10:00")
-        it_other_aid = _FakeSessionItem("other_ctrl", "张三\n09:45")
-        it_b = _FakeSessionItem("session_item_wxid_b", "张三\n09:30")
-        lst = _FakeSessionList([it_no_aid, it_other_aid, it_b])
-        root = _FakeRoot(lst, chat_name="")
+    def test_username_strict_rejects_empty_or_non_id_automation_id_homonym(self):
+        it_no_aid = _FakeSearchItem("", "张三\n10:00", on_click=lambda _c: setattr(root, "chat_name", "张三"))
+        it_other_aid = _FakeSearchItem("other_ctrl", "张三\n09:45", on_click=lambda _c: setattr(root, "chat_name", "张三"))
+        it_b = _FakeSearchItem("search_item_wxid_b", "张三\n09:30", on_click=lambda _c: setattr(root, "chat_name", "张三"))
+        root = _FakeRoot(search_resolver=lambda _q: [it_no_aid, it_other_aid, it_b], chat_name="")
         eng = self._make_bare_engine(root=root)
+        sent_keys = []
 
-        with mock.patch.object(sender_mod.auto, "SendKeys"), mock.patch.object(sender_mod.time, "sleep"):
-            with mock.patch.object(eng, "_verify_chat", return_value=True):
-                # 1) 无 AutomationId 的同名行排在前面时，必须跳过它并点中 session_item_wxid_b
-                ok, err = eng.open_chat("张三", display="张三", username="wxid_b")
-                self.assertTrue(ok)
-                self.assertEqual(err, "")
-                self.assertEqual(it_no_aid.clicked, 0)
-                self.assertEqual(it_other_aid.clicked, 0)
-                self.assertEqual(it_b.clicked, 1)
+        with mock.patch.object(sender_mod.auto, "SendKeys", side_effect=self._run_sendkeys_for_root(root, sent_keys)), \
+             mock.patch.object(sender_mod.time, "sleep"):
+            # 1) 无 AutomationId 的同名行排在前面时，必须跳过它并点中 search_item_wxid_b
+            ok, err = eng.open_chat("张三", display="张三", username="wxid_b")
+            self.assertTrue(ok, err)
+            self.assertEqual(err, "")
+            self.assertEqual(it_no_aid.clicked, 0)
+            self.assertEqual(it_other_aid.clicked, 0)
+            self.assertEqual(it_b.clicked, 1)
 
-                # 2) 指定不存在的 wxid_nonexistent 时，绝不回退点无 AutomationId 的同名行
-                ok2, err2 = eng.open_chat("张三", display="张三", username="wxid_nonexistent")
-                self.assertFalse(ok2)
-                self.assertIn("张三", err2)
-                self.assertEqual(it_no_aid.clicked, 0)
-                self.assertEqual(it_other_aid.clicked, 0)
-                self.assertEqual(it_b.clicked, 1)
+            # 2) 指定不存在的 wxid_nonexistent 时，绝不回退点无 AutomationId 的同名行
+            root.chat_name = ""
+            ok2, err2 = eng.open_chat("张三", display="张三", username="wxid_nonexistent", timeout=0.5)
+            self.assertFalse(ok2)
+            self.assertEqual(err2, "search_not_found")
+            self.assertEqual(it_no_aid.clicked, 0)
+            self.assertEqual(it_other_aid.clicked, 0)
+            self.assertEqual(it_b.clicked, 1)
+
+    def test_progressive_search_keys_and_symbol_emoji_fallback_avoids_homonym(self):
+        keys = sender_mod.search_keys("╰‿╯山西☜☞陕西-物流信息群")
+        self.assertLessEqual(len(keys), 5)
+        self.assertEqual(keys[0], "╰‿╯山西☜☞陕西-物流信息群")
+        self.assertIn("山西 陕西-物流信息群", keys)
+        self.assertIn("物流信息群", keys)
+
+        it_wrong = _FakeSearchItem("search_item_wrong@chatroom", "山西旅游群\n10:00", on_click=lambda _c: setattr(root, "chat_name", "山西旅游群"))
+        it_right = _FakeSearchItem("search_item_right@chatroom", "╰‿╯山西☜☞陕西-物流信息群\n09:30", on_click=lambda _c: setattr(root, "chat_name", "╰‿╯山西☜☞陕西-物流信息群"))
+        net_item = _FakeSearchItem("search_network_item", "搜索网络结果")
+
+        def resolver(q: str):
+            # 模拟完整符号名和空格核心都只出「搜索网络结果」，仅缩短关键词「物流信息群」/「山西」命中本地群
+            if q in ("╰‿╯山西☜☞陕西-物流信息群", "山西 陕西-物流信息群"):
+                return [net_item]
+            if q in ("物流信息群", "山西"):
+                return [it_wrong, it_right, net_item]
+            return []
+
+        root = _FakeRoot(search_resolver=resolver, chat_name="")
+        eng = self._make_bare_engine(root=root)
+        sent_keys = []
+
+        with mock.patch.object(sender_mod.auto, "SendKeys", side_effect=self._run_sendkeys_for_root(root, sent_keys)), \
+             mock.patch.object(sender_mod.time, "sleep"):
+            ok, err = eng.open_chat("╰‿╯山西☜☞陕西-物流信息群")
+            self.assertTrue(ok, err)
+            self.assertEqual(it_wrong.clicked, 0)
+            self.assertEqual(it_right.clicked, 1)
+            self.assertEqual(net_item.clicked, 0)
+
+    def test_member_count_suffix_stripping_and_literal_count_protection(self):
+        it_test = _FakeSearchItem("search_item_g_test@chatroom", "测试\n10:00", on_click=lambda _c: setattr(root, "chat_name", "测试 (3)按住鼠标 语音输入"))
+        root = _FakeRoot(search_resolver=lambda q: [it_test] if "测试" in q else [], chat_name="")
+        eng = self._make_bare_engine(root=root)
+        sent_keys = []
+
+        with mock.patch.object(sender_mod.auto, "SendKeys", side_effect=self._run_sendkeys_for_root(root, sent_keys)), \
+             mock.patch.object(sender_mod.time, "sleep"):
+            ok, err = eng.open_chat("测试")
+            self.assertTrue(ok, err)
+            self.assertEqual(it_test.clicked, 1)
+            # 测试 (4) 也能被 _already_in_chat 识别
+            root.chat_name = "测试 (4)"
+            self.assertTrue(eng._already_in_chat("测试", None))
+
+            # 目标本身字面带 (1) 时，不能与 (2) 误匹配
+            self.assertEqual(sender_mod._titles_match("测试群(2)", ["测试群(1)"]), 0)
+            self.assertEqual(sender_mod._titles_match("测试群(1)", ["测试群(1)"]), 3)
+
+    def test_network_only_cleans_search_ui_with_ctrl_a_backspace_and_esc(self):
+        net_item = _FakeSearchItem("search_network_item", "搜索网络结果 未知群")
+        root = _FakeRoot(search_resolver=lambda _q: [net_item], chat_name="")
+        eng = self._make_bare_engine(root=root)
+        sent_keys = []
+
+        with mock.patch.object(sender_mod.auto, "SendKeys", side_effect=self._run_sendkeys_for_root(root, sent_keys)), \
+             mock.patch.object(sender_mod.time, "sleep"):
+            ok, err = eng.open_chat("未知群", timeout=0.5)
+            self.assertFalse(ok)
+            self.assertEqual(err, "search_network_only")
+            self.assertEqual(net_item.clicked, 0)
+            self.assertEqual(root.search_box.query, "")
+            self.assertFalse(root.search_open)
+            self.assertTrue(any("{Ctrl}a{BackSpace}" in k for k in sent_keys))
+            self.assertIn("{Esc}", sent_keys)
+
+    def test_narrow_collapsed_search_recovers_via_ctrl_f(self):
+        it_target = _FakeSearchItem("search_item_narrow@chatroom", "窄屏测试群\n10:00", on_click=lambda _c: setattr(root, "chat_name", "窄屏测试群 (3)"))
+        root = _FakeRoot(search_resolver=lambda q: [it_target] if "窄屏测试群" in q else [], chat_name="", box_width=0)
+        eng = self._make_bare_engine(root=root)
+        sent_keys = []
+
+        with mock.patch.object(sender_mod.auto, "SendKeys", side_effect=self._run_sendkeys_for_root(root, sent_keys)), \
+             mock.patch.object(sender_mod.time, "sleep"):
+            ok, err = eng.open_chat("窄屏测试群")
+            self.assertTrue(ok, err)
+            self.assertIn("{Ctrl}f", sent_keys)
+            self.assertEqual(it_target.clicked, 1)
 
     def test_send_to_passes_username_and_myhistory_unpacks_tuple(self):
         eng = self._make_bare_engine(root=None)
-        with mock.patch.object(eng, "open_chat", return_value=(False, "会话列表未找到")) as m_open:
+        with mock.patch.object(eng, "open_chat", return_value=(False, "search_not_found")) as m_open:
             res = eng.send_to("wxid_dup2", "你好", display="张三", username="wxid_dup2")
             m_open.assert_called_once_with("wxid_dup2", display="张三", username="wxid_dup2")
             self.assertFalse(res["ok"])
-            self.assertIn("会话列表未找到", res["error"])
+            self.assertIn("search_not_found", res["error"])
 
         # myhistory._ui_one 必须能解包 (False, reason)，不能把非空 tuple 误判成 True
         fake_eng = mock.Mock()
@@ -631,87 +838,28 @@ class TestSenderOpenChatAndPlanner(unittest.TestCase):
         self.assertEqual(main_usernames, ["wxid_dup1", "wxid_dup2"])
         self.assertEqual(hook_usernames, ["wxid_dup1", "wxid_dup2"])
 
-    def test_scroll_session_list_retries_on_dropped_pagedown(self):
-        class _PagedSessionList:
-            def __init__(self):
-                self.page = 0
-                self.pagedown_calls = 0
-                self.item0 = _FakeSessionItem("session_item_a", "A\n10:00")
-                self.item1 = _FakeSessionItem("session_item_b", "B\n09:50")
-                self.item1.SetFocus = self._on_child_focus
-                self.item2 = _FakeSessionItem("session_item_111", "111\u200b\n09:40")
-                self.child_focused_before_retry = False
-
-            def _on_child_focus(self):
-                if self.pagedown_calls >= 1:
-                    self.child_focused_before_retry = True
-
-            def Exists(self, _t=0.3):
-                return True
-
-            def SetFocus(self):
-                return None
-
-            def GetChildren(self):
-                if self.page == 0:
-                    return [self.item0, self.item1]
-                return [self.item2]
-
-        lst = _PagedSessionList()
-        root = _FakeRoot(lst, chat_name="")
+    def test_display_name_aid_matches_and_pinned_prefix_without_scrolling(self):
+        # 微信 4.2.x 实测：aid 为 search_item_<显示名>，而非 search_item_<@chatroom/wxid_>
+        it_other = _FakeSearchItem("", "普通群\n10:00", on_click=lambda _c: setattr(root, "chat_name", "普通群"))
+        it_pinned = _FakeSearchItem("", "置顶\n文件传输助手\n09:40", on_click=lambda _c: setattr(root, "chat_name", "文件传输助手"))
+        it_grp = _FakeSearchItem("search_item_测试群5", "测试群5\n09:50", on_click=lambda _c: setattr(root, "chat_name", "测试群5"))
+        root = _FakeRoot(
+            search_resolver=lambda q: [it_other, it_pinned] if "文件" in q else ([it_grp] if "测试群5" in q else []),
+            chat_name="",
+        )
         eng = self._make_bare_engine(root=root)
+        sent_keys = []
 
-        def _fake_send_keys(key, **_kw):
-            # 模拟第一次 PageDown 失焦没翻动，子项 SetFocus 后第二次 PageDown 才翻动
-            if key == "{PageDown}":
-                lst.pagedown_calls += 1
-                if lst.pagedown_calls >= 2 and lst.child_focused_before_retry:
-                    lst.page = 1
-
-        with mock.patch.object(sender_mod.auto, "SendKeys", side_effect=_fake_send_keys), \
-             mock.patch.object(sender_mod.time, "sleep"), \
-             mock.patch.object(eng, "_verify_chat", return_value=True):
-            ok, err = eng.open_chat("111")
-            self.assertTrue(ok, err)
-            self.assertEqual(err, "")
-            self.assertEqual(lst.pagedown_calls, 2)
-            self.assertEqual(lst.item2.clicked, 1)
-
-    def test_username_fallback_when_no_session_aid_exposed_and_pinned_prefix(self):
-        # 模拟新版微信不再暴露 session_item_* AutomationId，且带「置顶」前缀行
-        it_other = _FakeSessionItem("", "普通群\n10:00")
-        it_target = _FakeSessionItem("", "置顶\n文件传输助手\n09:40")
-        lst = _FakeSessionList([it_other, it_target])
-        root = _FakeRoot(lst, chat_name="")
-        eng = self._make_bare_engine(root=root)
-
-        with mock.patch.object(sender_mod.auto, "SendKeys"), \
-             mock.patch.object(sender_mod.time, "sleep"), \
-             mock.patch.object(eng, "_verify_chat", return_value=True):
+        with mock.patch.object(sender_mod.auto, "SendKeys", side_effect=self._run_sendkeys_for_root(root, sent_keys)), \
+             mock.patch.object(sender_mod.time, "sleep"):
             ok, err = eng.open_chat("文件传输助手", display="文件传输助手", username="filehelper")
             self.assertTrue(ok, err)
-            self.assertEqual(err, "")
             self.assertEqual(it_other.clicked, 0)
-            self.assertEqual(it_target.clicked, 1)
+            self.assertEqual(it_pinned.clicked, 1)
 
-    def test_display_name_aid_matches_when_username_is_chatroom_or_wxid(self):
-        # 微信 4.2.x 实测：aid 为 session_item_<显示名>，而非 session_item_<@chatroom/wxid_>
-        it1 = _FakeSessionItem("session_item_普通群1", "普通群1\n10:00")
-        it2 = _FakeSessionItem("session_item_普通群2", "普通群2\n09:55")
-        it3 = _FakeSessionItem("session_item_测试群5", "测试群5\n09:50")
-        lst = _FakeSessionList([it1, it2, it3])
-        root = _FakeRoot(lst, chat_name="")
-        eng = self._make_bare_engine(root=root)
-
-        with mock.patch.object(sender_mod.auto, "SendKeys") as m_keys, \
-             mock.patch.object(sender_mod.time, "sleep"), \
-             mock.patch.object(eng, "_verify_chat", return_value=True):
-            ok, err = eng.open_chat("测试群5", display="测试群5", username="55213456789@chatroom")
-            self.assertTrue(ok, err)
-            self.assertEqual(err, "")
-            self.assertEqual(it3.clicked, 1)
-            # 快路径在当前页直接命中，不需要发 Home/PageDown
-            sent_keys = [c.args[0] for c in m_keys.call_args_list if c.args]
+            ok2, err2 = eng.open_chat("测试群5", display="测试群5", username="55213456789@chatroom")
+            self.assertTrue(ok2, err2)
+            self.assertEqual(it_grp.clicked, 1)
             self.assertNotIn("{Home}", sent_keys)
             self.assertNotIn("{PageDown}", sent_keys)
 

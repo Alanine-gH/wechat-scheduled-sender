@@ -17,25 +17,27 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import campaign as _campaign
 import scheduler as _scheduler
+import settings as _settings
 import targets as _targets
 
 DEFAULT_ROUNDS = 1          # 轮数：默认 1 轮
 DEFAULT_PER_ROUND = 0       # 每轮条数：0 = 跟随已选目标数（每个目标恰好 1 条）
-DEFAULT_INTERVAL_MIN = 3.5  # 轮间隔下限（分钟）
-DEFAULT_INTERVAL_MAX = 6.5  # 轮间隔上限（分钟）
+DEFAULT_INTERVAL_MIN: int = _settings.DEFAULT_INTERVAL_MIN  # 消息间隔下限（整数秒）
+DEFAULT_INTERVAL_MAX: int = _settings.DEFAULT_INTERVAL_MAX  # 消息间隔上限（整数秒）
 
 
 @dataclass
 class PlanRound:
     index: int
-    delay_seconds: float          # 相对上一轮开始的等待秒数
+    delay_seconds: int            # 相对上一轮/本轮内等待总秒数（整数秒）
     messages: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
+        sec = int(round(self.delay_seconds))
         return {
             "index": self.index,
-            "delay_seconds": round(self.delay_seconds, 2),
-            "delay_minutes": round(self.delay_seconds / 60.0, 2),
+            "delay_seconds": sec,
+            "delay_minutes": round(sec / 60.0, 2),
             "messages": self.messages,
             "count": len(self.messages),
         }
@@ -151,8 +153,8 @@ def build_plan(
     seed_date: Optional[str] = None,
     rounds: int = DEFAULT_ROUNDS,
     per_round: int = DEFAULT_PER_ROUND,
-    interval_min: float = DEFAULT_INTERVAL_MIN,
-    interval_max: float = DEFAULT_INTERVAL_MAX,
+    interval_min: int = DEFAULT_INTERVAL_MIN,
+    interval_max: int = DEFAULT_INTERVAL_MAX,
     media_by_target: Optional[Dict[str, List[str]]] = None,
     media_first: bool = True,
     target_entries: Optional[List[Dict[str, Any]]] = None,
@@ -163,12 +165,19 @@ def build_plan(
     不会把同一条消息对同一个群反复刷。
 
     每轮从 messages 里随机抽 per_round 条（不足则循环取），
-    再轮转分配给 targets；轮间隔用日期种子随机生成，当天可复现。
+    再轮转分配给 targets；消息间隔按整数秒用日期种子随机生成，当天可复现。
 
     ``media_by_target``：{目标名: [素材路径, ...]}。每条消息按目标取一条素材，
     第 r 轮取 pool[(r-1) % len(pool)]，这样多轮时素材会轮换。
     ``media_first`` 决定素材与文字的先后。
     """
+    ok_iv, i_min, i_max, err_iv = _settings.validate_interval_bounds(
+        interval_min, interval_max
+    )
+    if not ok_iv:
+        raise ValueError(err_iv)
+    assert i_min is not None and i_max is not None
+
     entries, names = _normalize_target_entries(targets, target_entries)
     seed_date = seed_date or _dt.date.today().isoformat()
     rng = random.Random(seed_date)  # 种子 = 日期，稳定可复现
@@ -196,7 +205,7 @@ def build_plan(
             picked = rng.sample(messages, per_round)
         else:
             picked = [messages[rng.randrange(len(messages))] for _ in range(per_round)]
-        plan_rounds.append(PlanRound(index=r + 1, delay_seconds=0.0, messages=picked))
+        plan_rounds.append(PlanRound(index=r + 1, delay_seconds=0, messages=picked))
 
     # 把每轮消息轮转分配给目标（随机起点，保证每个目标都被覆盖），
     # 并给每一条消息分配随机等待时间。
@@ -214,10 +223,10 @@ def build_plan(
                 tgt = entry["name"]
                 uname = entry["username"]
                 if first_send:
-                    wait = 0.0            # 第一条立即发
+                    wait = 0              # 第一条立即发
                     first_send = False
                 else:
-                    wait = delay_rng.uniform(interval_min, interval_max) * 60.0
+                    wait = int(delay_rng.randint(i_min, i_max))
                 pool = (
                     (media_by_target.get(uname) if uname else None)
                     or media_by_target.get(tgt)
@@ -233,13 +242,13 @@ def build_plan(
                     "text": msg,
                     "media_path": media_path,
                     "media_first": bool(media_first),
-                    "delay_seconds": round(wait, 2),
+                    "delay_seconds": int(wait),
                 })
-        pr.delay_seconds = sum(p["delay_seconds"] for p in pairs)
+        pr.delay_seconds = int(sum(p["delay_seconds"] for p in pairs))
         assignments.append({"index": pr.index, "pairs": pairs})
 
     total = sum(len(a["pairs"]) for a in assignments)
-    total_seconds = sum(pp["delay_seconds"] for a in assignments for pp in a["pairs"])
+    total_seconds = int(sum(pp["delay_seconds"] for a in assignments for pp in a["pairs"]))
     username_of = {e["name"]: e["username"] for e in entries if e.get("username")}
 
     return {
@@ -253,7 +262,7 @@ def build_plan(
         "message_pool": len(messages),
         "total_messages": total,
         "media_count": media_count,
-        "estimated_seconds": round(total_seconds, 1),
+        "estimated_seconds": int(round(total_seconds)),
         "estimated_minutes": round(total_seconds / 60.0, 1),
         "round_plans": [pr.to_dict() for pr in plan_rounds],
         "assignments": assignments,
@@ -267,8 +276,8 @@ def build_campaign_plan(targets: List[Any],
                         campaign_obj,
                         day: Optional[_dt.date] = None,
                         start_at: str = _scheduler.DEFAULT_START_AT,
-                        interval_min: float = DEFAULT_INTERVAL_MIN,
-                        interval_max: float = DEFAULT_INTERVAL_MAX,
+                        interval_min: int = DEFAULT_INTERVAL_MIN,
+                        interval_max: int = DEFAULT_INTERVAL_MAX,
                         hook_delay_min: float = _scheduler.DEFAULT_HOOK_DELAY_MIN,
                         hook_days: Optional[List[str]] = None,
                         media_by_target: Optional[Dict[str, List[str]]] = None,
@@ -292,6 +301,13 @@ def build_campaign_plan(targets: List[Any],
     ``run_cap`` > 0 时截断事件总数（防手滑一次发太多）。
     启用 ``enforce_window`` 时，落在时段外的事件会被剔除并记录原因。
     """
+    ok_iv, i_min, i_max, err_iv = _settings.validate_interval_bounds(
+        interval_min, interval_max
+    )
+    if not ok_iv:
+        raise ValueError(err_iv)
+    assert i_min is not None and i_max is not None
+
     entries, names = _normalize_target_entries(targets, target_entries)
     day = day or (now or _dt.datetime.now()).date()
     media_by_target = media_by_target or {}
@@ -333,7 +349,7 @@ def build_campaign_plan(targets: List[Any],
 
     events = _scheduler.build_events(
         names, campaign_obj, day=day, start_at=start_at,
-        interval_min=interval_min, interval_max=interval_max,
+        interval_min=i_min, interval_max=i_max,
         hook_delay_min=hook_delay_min, hook_days=hook_days,
         media_by_target=media_by_target,
         seed=day.isoformat(), now=now,
@@ -414,6 +430,8 @@ def build_campaign_plan(targets: List[Any],
         "total_messages": len(out_events),
         "main_count": main_count,
         "hook_count": hook_count,
+        "span_seconds": int(round(span)),
+        "estimated_seconds": int(round(span)),
         "span_minutes": round(span / 60.0, 1),
         "estimated_minutes": round(span / 60.0, 1),
         "campaign": camp.to_dict() if camp is not None else {},

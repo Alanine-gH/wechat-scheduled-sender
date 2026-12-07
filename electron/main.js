@@ -285,6 +285,93 @@ let win = null;
 function registerIpc() {
   // 设置页独立窗口：单例，已开就聚焦，避免开出多个
   let settingsWin = null;
+  let helpWin = null;
+  const MANUAL_MD_NAME = '使用说明-给使用者.md';
+  const MANUAL_PDF_NAME = '使用说明-给使用者.pdf';
+
+  function docsDir() {
+    return path.resolve(app.isPackaged
+      ? path.join(process.resourcesPath, 'docs')
+      : path.join(__dirname, '..', 'docs'));
+  }
+
+  ipcMain.handle('wcs:open-manual', async () => {
+    try {
+      if (helpWin && !helpWin.isDestroyed()) {
+        helpWin.focus();
+        return { ok: true, focused: true };
+      }
+      const uiPath = app.isPackaged
+        ? path.join(process.resourcesPath, 'frontend', 'help.html')
+        : path.join(__dirname, '..', 'frontend', 'help.html');
+
+      helpWin = new BrowserWindow({
+        width: 980,
+        height: 860,
+        minWidth: 720,
+        minHeight: 540,
+        title: '使用手册 · 微信定时群发控制台',
+        backgroundColor: '#f7f8fa',
+        autoHideMenuBar: true,
+        parent: win || undefined,
+        webPreferences: {
+          preload: path.join(__dirname, 'preload.js'),
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: false,
+          additionalArguments: [
+            '--wcs-port=' + mainPort,
+            '--wcs-token=' + TOKEN,
+            '--wcs-dataroot=' + DATA_ROOT,
+          ],
+        },
+      });
+      helpWin.loadFile(uiPath);
+      helpWin.on('closed', () => { helpWin = null; });
+      helpWin.webContents.setWindowOpenHandler(({ url }) => {
+        if (/^https?:/i.test(url)) shell.openExternal(url);
+        return { action: 'deny' };
+      });
+      helpWin.webContents.on('did-fail-load', (_e, code, desc, url) =>
+        log('使用手册加载失败 code=' + code + ' desc=' + desc + ' url=' + url)
+      );
+      return { ok: true };
+    } catch (e) {
+      log('打开使用手册失败: ' + ((e && e.message) || e));
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  });
+
+  ipcMain.handle('wcs:read-manual', async () => {
+    try {
+      const dir = docsDir();
+      const mdPath = path.resolve(dir, MANUAL_MD_NAME);
+      const pdfPath = path.resolve(dir, MANUAL_PDF_NAME);
+      const hasPdf = pdfPath.startsWith(dir + path.sep) && fs.existsSync(pdfPath);
+      if (!mdPath.startsWith(dir + path.sep) || !fs.existsSync(mdPath)) {
+        return { ok: false, error: '未找到使用说明文件', hasPdf, mdPath, pdfPath };
+      }
+      const markdown = fs.readFileSync(mdPath, 'utf8');
+      return { ok: true, markdown, hasPdf, mdPath, pdfPath };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e), hasPdf: false };
+    }
+  });
+
+  ipcMain.handle('wcs:open-manual-pdf', async () => {
+    try {
+      const dir = docsDir();
+      const pdfPath = path.resolve(dir, MANUAL_PDF_NAME);
+      if (!pdfPath.startsWith(dir + path.sep) || !fs.existsSync(pdfPath)) {
+        return { ok: false, error: '未找到 PDF 使用手册' };
+      }
+      const errMsg = await shell.openPath(pdfPath);
+      if (errMsg) return { ok: false, error: errMsg };
+      return { ok: true, path: pdfPath };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  });
 
   ipcMain.handle('wcs:open-settings', async () => {
     try {

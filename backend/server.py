@@ -79,6 +79,9 @@ CACHE_DIR = userdata.sub(userdata.DIR_CACHE)
 FRONTEND_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend"
 )
+DOCS_DIR = os.path.join(os.path.dirname(FRONTEND_DIR), "docs")
+MANUAL_MD_NAME = "使用说明-给使用者.md"
+MANUAL_PDF_NAME = "使用说明-给使用者.pdf"
 MESSAGES_FILE = os.path.join(DATA_DIR, "messages.txt")
 CAMPAIGN_FILE = os.path.join(DATA_DIR, "campaign.txt")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -86,8 +89,9 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 AUTH_TOKEN = ""   # 由 main() 注入
 
 # 当前程序版本，由 main() 注入（Electron 传 app.getVersion()）。
-# 浏览器模式/直接跑 server.py 时留空，检查更新会提示「未知当前版本」。
-APP_VERSION = ""
+# 浏览器模式/直接跑 server.py 未传 --version 时回退到 DEFAULT_APP_VERSION。
+DEFAULT_APP_VERSION = "2.3.0"
+APP_VERSION = DEFAULT_APP_VERSION
 
 
 def read_mode() -> str:
@@ -113,8 +117,8 @@ def schedule_config() -> Dict[str, Any]:
         "daily_cap": int(s["daily_cap"]),
         "run_cap": int(s["run_cap"]),
         "max_fail_streak": int(s["max_fail_streak"]),
-        "interval_min": float(s["interval_min"]),
-        "interval_max": float(s["interval_max"]),
+        "interval_min": int(s["interval_min"]),
+        "interval_max": int(s["interval_max"]),
         "cooldown_every": int(s["cooldown_every"]),
         "cooldown_seconds": int(s["cooldown_seconds"]),
         "retry_times": int(s["retry_times"]),
@@ -1380,7 +1384,7 @@ def _execute_plan(engine, plan: dict) -> None:
             wait_s = float(pair.get("delay_seconds") or 0)
             if wait_s > 0:
                 nxt = pair.get("target")
-                RT.log("INFO", "等待 %.1f 分钟后发送 -> %s" % (wait_s / 60.0, nxt))
+                RT.log("INFO", "等待 %d 秒后发送 -> %s" % (int(round(wait_s)), nxt))
                 slept = 0.0
                 while slept < wait_s and st["running"]:
                     time.sleep(min(2.0, wait_s - slept))
@@ -1573,14 +1577,24 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/") and not p.startswith("/api/") \
                     and not p.startswith("/shots/"):
                 rel = p.lstrip("/")
-                if rel and ".." not in rel and "/" not in rel:
+                # 只接受纯文件名：拒绝 ..、正斜杠、反斜杠、盘符冒号（Windows 下
+                # os.path.join(FRONTEND_DIR, "C:\\x.js") 会直接丢掉前缀 → 目录逃逸）。
+                if (rel and ".." not in rel and "/" not in rel
+                        and "\\" not in rel and ":" not in rel
+                        and "\x00" not in rel):
                     name, ext = os.path.splitext(rel)
                     ctype = {".html": "text/html; charset=utf-8",
                              ".css": "text/css; charset=utf-8",
                              ".js": "application/javascript; charset=utf-8"}.get(ext.lower())
                     if ctype:
                         full = os.path.join(FRONTEND_DIR, rel)
-                        if os.path.isfile(full):
+                        try:
+                            base_real = os.path.realpath(FRONTEND_DIR)
+                            full_real = os.path.realpath(full)
+                            inside = os.path.commonpath([base_real, full_real]) == base_real
+                        except Exception:
+                            inside = False
+                        if inside and os.path.isfile(full):
                             return self._file(full, ctype)
             if p == "/api/paths":
                 return self._json(userdata.describe())
@@ -1660,7 +1674,7 @@ class Handler(BaseHTTPRequestHandler):
                 st = settings_mod.load(DATA_DIR)
                 return self._json({
                     "ok": True,
-                    "version": APP_VERSION or "未知",
+                    "version": APP_VERSION or DEFAULT_APP_VERSION,
                     "repo": update_mod.REPO,
                     "releases_url": update_mod.RELEASES_PAGE,
                     "pan_url": str(st.get("pan_url") or ""),
@@ -1669,6 +1683,25 @@ class Handler(BaseHTTPRequestHandler):
                     "data_root": ROOT,
                     "updates_dir": os.path.join(ROOT, "updates"),
                 })
+            if p == "/api/manual":
+                md_path = os.path.join(DOCS_DIR, MANUAL_MD_NAME)
+                pdf_path = os.path.join(DOCS_DIR, MANUAL_PDF_NAME)
+                if not os.path.isfile(md_path):
+                    return self._json({"ok": False, "error": "未找到使用说明文件"}, 404)
+                with open(md_path, "r", encoding="utf-8") as f:
+                    text = f.read()
+                return self._json({
+                    "ok": True,
+                    "markdown": text,
+                    "has_pdf": os.path.isfile(pdf_path),
+                    "version": APP_VERSION or DEFAULT_APP_VERSION,
+                })
+            if p == "/api/manual/pdf":
+                pdf_path = os.path.join(DOCS_DIR, MANUAL_PDF_NAME)
+                if not os.path.isfile(pdf_path):
+                    return self._json({"ok": False, "error": "未找到 PDF 使用手册"}, 404)
+                with open(pdf_path, "rb") as f:
+                    return self._send(200, f.read(), "application/pdf")
             if p == "/api/myhistory/status":
                 return self._json({"ok": True, **myhistory_mod.status()})
             if p == "/api/myhistory/self":
@@ -1923,12 +1956,23 @@ class Handler(BaseHTTPRequestHandler):
                         media_by_target = {
                             k: [x.path for x in v] for k, v in assign.items()
                         }
+                cfg = schedule_config()
+                raw_min = body.get("interval_min")
+                raw_max = body.get("interval_max")
+                i_min_in = raw_min if raw_min is not None else cfg["interval_min"]
+                i_max_in = raw_max if raw_max is not None else cfg["interval_max"]
+                ok_iv, i_min, i_max, err_iv = settings_mod.validate_interval_bounds(
+                    i_min_in, i_max_in
+                )
+                if not ok_iv:
+                    return self._json({"ok": False, "error": err_iv}, 400)
+                assert i_min is not None and i_max is not None
+
                 # ── 内容编排模式：绝对时间 + 双波次剧本 ──
                 # body.campaign = true 时走这条；否则仍走原来的「轮次 + 相对间隔」
                 if body.get("campaign"):
                     camp_path = body.get("campaign_file") or CAMPAIGN_FILE
                     camp = campaign_mod.load_campaign(camp_path)
-                    cfg = schedule_config()
                     # body 里的值优先，没给就用配置里的
                     start_at = body.get("start_at") or cfg["start_at"]
                     hook_delay = float(body.get("hook_delay_min")
@@ -1948,10 +1992,8 @@ class Handler(BaseHTTPRequestHandler):
                         targets=valid_entries,
                         campaign_obj=camp,
                         start_at=start_at,
-                        interval_min=float(body.get("interval_min")
-                                           or cfg["interval_min"]),
-                        interval_max=float(body.get("interval_max")
-                                           or cfg["interval_max"]),
+                        interval_min=i_min,
+                        interval_max=i_max,
                         hook_delay_min=hook_delay,
                         hook_days=hook_days,
                         media_by_target=media_by_target,
@@ -1973,6 +2015,8 @@ class Handler(BaseHTTPRequestHandler):
                         plan["total_messages"] = 0
                         plan["main_count"] = 0
                         plan["hook_count"] = 0
+                        plan["span_seconds"] = 0
+                        plan["estimated_seconds"] = 0
                         plan["blocked_reason"] = (
                             "今天是%s，不在允许投放的星期（%s）里"
                             % (plan.get("weekday_cn"),
@@ -2001,8 +2045,8 @@ class Handler(BaseHTTPRequestHandler):
                     messages=msgs, targets=valid_entries,
                     rounds=int(body.get("rounds") or planner.DEFAULT_ROUNDS),
                     per_round=int(body.get("per_round") or planner.DEFAULT_PER_ROUND),
-                    interval_min=float(body.get("interval_min") or planner.DEFAULT_INTERVAL_MIN),
-                    interval_max=float(body.get("interval_max") or planner.DEFAULT_INTERVAL_MAX),
+                    interval_min=i_min,
+                    interval_max=i_max,
                     media_by_target=media_by_target,
                     media_first=bool(media_spec.get("media_first", True)),
                 )
@@ -2296,7 +2340,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = body or {}
                 # 只挑出调度相关字段，校验与写入交给 settings 模块
                 keys = ("start_at", "hook_delay_minutes", "weekly_cap", "daily_cap",
-                        "run_cap", "max_fail_streak", "interval_min", "interval_max",
+                        "run_cap", "max_fail_streak", "interval_unit",
+                        "interval_min", "interval_max",
                         "cooldown_every", "cooldown_seconds", "retry_times",
                         "retry_delay_seconds", "verify_timeout", "clear_input_before",
                         "auto_enabled", "auto_check_seconds", "inbox_auto_poll",
@@ -2499,7 +2544,7 @@ def main(host="127.0.0.1", port=8791, token="", quiet=False, version=""):
     """启动服务。port=0 表示由系统分配空闲端口（Electron 用这种模式）。"""
     global AUTH_TOKEN, APP_VERSION
     AUTH_TOKEN = token or ""
-    APP_VERSION = (version or "").strip().lstrip("vV")
+    APP_VERSION = (version or "").strip().lstrip("vV") or DEFAULT_APP_VERSION
 
     srv = ThreadingHTTPServer((host, port), Handler)
     actual_port = srv.server_address[1]

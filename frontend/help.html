@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'">
+<title>使用手册 · 微信定时群发控制台</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%232563eb'/></svg>">
+<link rel="stylesheet" href="common.css">
+<style>
+  .wrap{max-width:940px;margin:0 auto;padding:22px 22px 48px}
+  .phead{position:sticky;top:0;z-index:30;
+    background:rgba(247,248,250,.96);backdrop-filter:blur(8px);
+    padding:14px 0 12px;margin-bottom:14px;
+    border-bottom:1px solid var(--line)}
+  .phead-top{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .phead h1{font-size:21px;margin:0;letter-spacing:-.3px}
+  .phead .sub{color:var(--ink2);font-size:12.5px;margin:4px 0 0}
+  .phead .bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+  .jump-bar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:8px}
+  .jump-lbl{font-size:12px;color:var(--ink2)}
+  .btn.sm{padding:6px 11px;font-size:12px;border-radius:8px}
+  .btn.right{margin-left:auto}
+
+  .doc-card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+    padding:24px 28px 30px;box-shadow:var(--shadow)}
+  .md-body{font-size:14px;line-height:1.75;color:var(--ink);word-break:break-word}
+  .md-body h1{font-size:22px;margin:0 0 12px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+  .md-body h2{font-size:17px;margin:28px 0 10px;padding-bottom:6px;border-bottom:1px solid #f0f2f6;color:#111827;scroll-margin-top:138px}
+  .md-body h3{font-size:15px;margin:20px 0 8px;color:#1f2937;scroll-margin-top:138px}
+  .md-body h4{font-size:14px;margin:14px 0 6px;color:#334155}
+  .md-body p{margin:8px 0}
+  .md-body ul,.md-body ol{margin:8px 0 10px;padding-left:22px}
+  .md-body li{margin:4px 0}
+  .md-body hr{border:0;border-top:1px solid var(--line);margin:22px 0}
+  .md-body blockquote{margin:12px 0;padding:10px 14px;border-left:3px solid var(--blue);
+    background:#f8faff;border-radius:0 10px 10px 0;color:#1e3a8a;font-size:13px}
+  .md-body blockquote p{margin:4px 0}
+  .md-body code{font-family:ui-monospace,Consolas,"Courier New",monospace;font-size:12.5px;
+    background:#f1f5f9;color:#0f172a;padding:1px 6px;border-radius:5px;border:1px solid #e2e8f0}
+  .md-body .code-wrap{position:relative;margin:12px 0}
+  .md-body pre{margin:0;padding:14px 16px;background:#0f172a;color:#f8fafc;border-radius:10px;
+    overflow:auto;font-family:ui-monospace,Consolas,"Courier New",monospace;font-size:12.5px;line-height:1.6}
+  .md-body pre code{background:transparent;color:inherit;padding:0;border:0;font-size:inherit}
+  .md-body .copy-code-btn{position:absolute;top:8px;right:8px;padding:4px 9px;font-size:11.5px;
+    border-radius:6px;border:1px solid rgba(255,255,255,.22);background:rgba(30,41,59,.88);
+    color:#e2e8f0;cursor:pointer}
+  .md-body .copy-code-btn:hover{background:#2563eb;border-color:#2563eb;color:#fff}
+  .md-body .tbl-wrap{overflow:auto;margin:12px 0;border:1px solid var(--line);border-radius:10px}
+  .md-body table{width:100%;border-collapse:collapse;font-size:13px}
+  .md-body th,.md-body td{padding:8px 11px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+  .md-body th{background:#fbfcfe;font-weight:600;color:var(--ink2)}
+  .md-body tr:last-child td{border-bottom:0}
+  .md-body a{color:var(--blue);text-decoration:underline}
+  .md-body a:hover{color:#1d4fd8}
+
+  .err-box{background:#fdf2f2;border:1px solid #f2d5d5;color:#991b1b;border-radius:10px;padding:14px 16px;font-size:13px}
+  @media(max-width:720px){
+    .wrap{padding:14px 12px 36px}
+    .doc-card{padding:16px 14px 22px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="phead">
+    <div class="phead-top">
+      <h1>使用手册 · 排查与反馈指南</h1>
+      <span class="pill" id="verBadge">版本读取中…</span>
+    </div>
+    <p class="sub">离线内置手册（兼容微信 3.x / 4.x · 原生搜索 · 整数秒间隔）。遇到异常时可一键下载日志并按模板反馈。</p>
+    <div class="bar">
+      <button class="btn primary" id="copyTplBtn" type="button">复制问题反馈与日志模板</button>
+      <button class="btn" id="downloadLogsBtn" type="button">一键下载排查日志 (.zip)</button>
+      <button class="btn" id="openPdfBtn" type="button" disabled>打开 PDF 手册</button>
+      <button class="btn ghost right" id="closeBtn" type="button" title="关闭使用手册">关闭</button>
+    </div>
+    <div class="jump-bar">
+      <span class="jump-lbl">快速跳转：</span>
+      <button class="btn sm" data-jump="核心群发流程" type="button">核心流程</button>
+      <button class="btn sm" data-jump="出问题排查的方法" type="button">排查方法</button>
+      <button class="btn sm" data-jump="反馈问题" type="button">反馈模板</button>
+      <button class="btn sm" data-jump="独立设置页" type="button">设置说明</button>
+    </div>
+  </div>
+
+  <div class="doc-card rise">
+    <div class="md-body" id="manualBody">
+      <div class="hint">正在读取使用手册…</div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="common.js"></script>
+<script>
+'use strict';
+
+let currentVersion = '2.3.0';
+let hasPdfManual = false;
+let codeBlocksRaw = [];
+
+function slugifyHeading(text){
+  // GitHub 风格：去掉标点后每个空白字符各转一个 "-"（"A & B" → "a--b"），
+  // 与手册目录里的 #xxx--yyy 锚点保持一致。
+  return String(text || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^\u4e00-\u9fa5a-z0-9\s-]/g, '')
+    .replace(/\s/g, '-');
+}
+
+function anchorFromHref(href){
+  // 目录链接形如 #一、软件介绍：用与标题相同的规则规整，避免「、」「（」导致跳转失效
+  let frag = String(href || '').replace(/^#/, '');
+  try{ frag = decodeURIComponent(frag); }catch(_){}
+  return '#' + slugifyHeading(frag);
+}
+
+function formatEmphasis(escaped){
+  return escaped
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+}
+
+function formatPlainSegment(raw){
+  const re = /\[([^\]]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+)/g;
+  let out = '';
+  let last = 0;
+  let m;
+  while((m = re.exec(raw)) !== null){
+    if(m.index > last){
+      out += formatEmphasis(escapeHtml(raw.slice(last, m.index)));
+    }
+    if(m[1] !== undefined){
+      const label = m[1];
+      const href = m[2];
+      if(/^https?:\/\//i.test(href)){
+        out += `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${formatEmphasis(escapeHtml(label))}</a>`;
+      }else if(href.startsWith('#')){
+        out += `<a href="${escapeHtml(anchorFromHref(href))}">${formatEmphasis(escapeHtml(label))}</a>`;
+      }else{
+        out += formatEmphasis(escapeHtml(m[0]));
+      }
+    }else if(m[3] !== undefined){
+      const url = m[3];
+      out += `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>`;
+    }
+    last = re.lastIndex;
+  }
+  if(last < raw.length){
+    out += formatEmphasis(escapeHtml(raw.slice(last)));
+  }
+  return out;
+}
+
+function formatInline(raw){
+  const parts = String(raw || '').split(/(`[^`\n]+`)/g);
+  return parts.map(part => {
+    if(part.length >= 2 && part.startsWith('`') && part.endsWith('`')){
+      return '<code>' + escapeHtml(part.slice(1, -1)) + '</code>';
+    }
+    return formatPlainSegment(part);
+  }).join('');
+}
+
+function splitTableRow(line){
+  let s = line.trim();
+  if(s.startsWith('|')) s = s.slice(1);
+  if(s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').map(c => c.trim());
+}
+
+function isTableSeparator(line){
+  const cells = splitTableRow(line);
+  return cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c));
+}
+
+function renderMarkdown(md){
+  codeBlocksRaw = [];
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+  const html = [];
+  let i = 0;
+
+  while(i < lines.length){
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if(!trimmed){
+      i++;
+      continue;
+    }
+
+    // Fenced code block
+    const fenceMatch = trimmed.match(/^```(.*)$/);
+    if(fenceMatch){
+      const codeLines = [];
+      i++;
+      while(i < lines.length && !lines[i].trim().startsWith('```')){
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if(i < lines.length) i++;
+      const rawCode = codeLines.join('\n');
+      const idx = codeBlocksRaw.length;
+      codeBlocksRaw.push(rawCode);
+      html.push(
+        `<div class="code-wrap">` +
+        `<button class="copy-code-btn" type="button" data-copy-code="${idx}">复制内容</button>` +
+        `<pre><code>${escapeHtml(rawCode)}</code></pre></div>`
+      );
+      continue;
+    }
+
+    // Horizontal rule
+    if(/^(-{3,}|\*{3,})$/.test(trimmed)){
+      html.push('<hr>');
+      i++;
+      continue;
+    }
+
+    // Headings
+    const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if(hMatch){
+      const level = hMatch[1].length;
+      const titleRaw = hMatch[2].trim();
+      const id = slugifyHeading(titleRaw);
+      html.push(`<h${level} id="${escapeHtml(id)}">${formatInline(titleRaw)}</h${level}>`);
+      i++;
+      continue;
+    }
+
+    // Blockquote
+    if(trimmed.startsWith('>')){
+      const bqLines = [];
+      while(i < lines.length && lines[i].trim().startsWith('>')){
+        bqLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      const bqHtml = bqLines.map(l => l ? `<p>${formatInline(l)}</p>` : '').join('');
+      html.push(`<blockquote>${bqHtml}</blockquote>`);
+      continue;
+    }
+
+    // Table
+    if(trimmed.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])){
+      const headers = splitTableRow(lines[i]);
+      i += 2;
+      const rows = [];
+      while(i < lines.length && lines[i].trim().includes('|') && lines[i].trim() !== ''){
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const thHtml = headers.map(h => `<th>${formatInline(h)}</th>`).join('');
+      const trHtml = rows.map(r => {
+        const tds = headers.map((_, col) => `<td>${formatInline(r[col] || '')}</td>`).join('');
+        return `<tr>${tds}</tr>`;
+      }).join('');
+      html.push(`<div class="tbl-wrap"><table><thead><tr>${thHtml}</tr></thead><tbody>${trHtml}</tbody></table></div>`);
+      continue;
+    }
+
+    // Unordered / Ordered List
+    const ulMatch = line.match(/^\s*[-*]\s+(.+)$/);
+    const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
+    if(ulMatch || olMatch){
+      const isOl = Boolean(olMatch);
+      const tag = isOl ? 'ol' : 'ul';
+      const items = [];
+      while(i < lines.length){
+        const cur = lines[i];
+        const mItem = isOl ? cur.match(/^\s*\d+\.\s+(.+)$/) : cur.match(/^\s*[-*]\s+(.+)$/);
+        if(mItem){
+          items.push([mItem[1]]);
+          i++;
+        }else if(/^\s{2,}\S/.test(cur) && items.length){
+          const sub = cur.trim();
+          const subList = sub.match(/^[-*]\s+(.+)$/) || sub.match(/^\d+\.\s+(.+)$/);
+          items[items.length - 1].push(subList ? subList[1] : sub);
+          i++;
+        }else{
+          break;
+        }
+      }
+      const liHtml = items.map(parts => {
+        if(parts.length === 1) return `<li>${formatInline(parts[0])}</li>`;
+        return `<li>${formatInline(parts[0])}<br><span style="color:var(--ink2);font-size:13px">${parts.slice(1).map(formatInline).join('<br>')}</span></li>`;
+      }).join('');
+      html.push(`<${tag}>${liHtml}</${tag}>`);
+      continue;
+    }
+
+    // Paragraph
+    const pLines = [];
+    while(i < lines.length){
+      const cur = lines[i];
+      const ct = cur.trim();
+      if(!ct || ct.startsWith('```') || /^(#{1,4})\s+/.test(cur) || ct.startsWith('>')
+         || /^(-{3,}|\*{3,})$/.test(ct) || /^\s*[-*]\s+/.test(cur) || /^\s*\d+\.\s+/.test(cur)
+         || (ct.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))){
+        break;
+      }
+      pLines.push(ct);
+      i++;
+    }
+    if(pLines.length){
+      html.push(`<p>${pLines.map(formatInline).join('<br>')}</p>`);
+    }
+  }
+  return html.join('\n');
+}
+
+function buildFeedbackTemplate(ver){
+  const v = (ver && ver !== '未知') ? ('v' + String(ver).replace(/^v/i, '')) : 'v2.3.0';
+  return [
+    '【微信定时群发控制台 - 问题反馈】',
+    '1. 软件版本：' + v,
+    '2. 微信版本：如 4.2.1.11（或 3.9.x，可从下载日志压缩包内的 env_summary.txt 查看）',
+    '3. Windows 系统与缩放：如 Win11 23H2 / 125% 缩放（单屏/双屏）',
+    '4. 复现步骤：',
+    '   - 第几步出现问题：例如「第 4 步点击开始发送后搜不到群」',
+    '   - 单开还是双开：单微信 / 双微信并行',
+    '   - 发送类型：纯文字 / 图片 / 文件 / 内容编排 / 自动运行',
+    '5. 预期结果：例如「搜索群名后进入会话并等待 180 秒发送」',
+    '6. 实际现象 / 报错原文：例如「提示 search_not_found」',
+    '7. 附件清单：',
+    '   - [x] 已附排查日志压缩包：WeChatSender-logs-xxxxxxxx-xxxxxx.zip（必附）',
+    '   - [ ] 已附脱敏界面 / 微信窗口截图（选附）',
+    '8. QQ 交流群：1127649739（https://qm.qq.com/q/kemAO19mBG）'
+  ].join('\n');
+}
+
+async function copyText(text, okMsg){
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      await navigator.clipboard.writeText(text);
+      toast(okMsg || '已复制到剪贴板');
+      return true;
+    }
+  }catch(_){}
+  try{
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if(ok){
+      toast(okMsg || '已复制到剪贴板');
+      return true;
+    }
+  }catch(_){}
+  toast('复制失败，请手动选中下方模板复制');
+  return false;
+}
+
+function jumpToSection(keyword){
+  const body = $('manualBody');
+  if(!body) return;
+  const headings = body.querySelectorAll('h1, h2, h3, h4');
+  for(const h of headings){
+    if((h.textContent || '').includes(keyword)){
+      h.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+  }
+  toast('未找到对应章节：' + keyword);
+}
+
+async function loadAppMeta(){
+  try{
+    const info = await api('/api/app');
+    if(info && info.version){
+      currentVersion = String(info.version).replace(/^v/i, '');
+      $('verBadge').textContent = '当前版本 v' + currentVersion;
+      return;
+    }
+  }catch(_){}
+  $('verBadge').textContent = 'v' + currentVersion;
+}
+
+async function loadManual(){
+  const box = $('manualBody');
+  try{
+    let res = null;
+    if(WCS && typeof WCS.readManual === 'function'){
+      res = await WCS.readManual();
+    }else{
+      res = await api('/api/manual');
+      if(res && res.version){
+        currentVersion = String(res.version).replace(/^v/i, '');
+        $('verBadge').textContent = '当前版本 v' + currentVersion;
+      }
+    }
+    if(!res || !res.ok || !res.markdown){
+      throw new Error((res && res.error) || '读取使用说明失败');
+    }
+    hasPdfManual = Boolean(res.hasPdf || res.has_pdf);
+    const pdfBtn = $('openPdfBtn');
+    if(pdfBtn){
+      pdfBtn.disabled = !hasPdfManual;
+      pdfBtn.title = hasPdfManual ? '打开本地 PDF 版使用手册' : '当前安装包未附带 PDF 版手册';
+    }
+    box.innerHTML = renderMarkdown(res.markdown);
+  }catch(e){
+    box.innerHTML = `<div class="err-box">读取使用手册失败：${escapeHtml(e && e.message)}</div>`;
+  }
+}
+
+$('copyTplBtn').addEventListener('click', ()=>{
+  copyText(buildFeedbackTemplate(currentVersion), '已复制问题反馈与日志模板（含当前版本）');
+});
+
+$('downloadLogsBtn').addEventListener('click', async ()=>{
+  try{
+    const headers = API_TOKEN ? {'X-Token': API_TOKEN} : {};
+    const resp = await fetch(API_BASE + '/api/logs/download', {headers});
+    if(!resp.ok) throw new Error('HTTP ' + resp.status);
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    a.download = `WeChatSender-logs-${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 1000);
+    toast('已下载排查日志压缩包，请连同模板一起发群或给开发者');
+  }catch(e){
+    toast('下载排查日志失败：' + e.message);
+  }
+});
+
+$('openPdfBtn').addEventListener('click', async ()=>{
+  if(!hasPdfManual) return toast('未找到 PDF 手册文件');
+  try{
+    if(WCS && typeof WCS.openManualPdf === 'function'){
+      const r = await WCS.openManualPdf();
+      if(!r || !r.ok) throw new Error((r && r.error) || '无法打开 PDF');
+      return;
+    }
+    const q = API_TOKEN ? ('?token=' + encodeURIComponent(API_TOKEN)) : '';
+    window.open(API_BASE + '/api/manual/pdf' + q, '_blank');
+  }catch(e){
+    toast('打开 PDF 失败：' + e.message);
+  }
+});
+
+$('closeBtn').addEventListener('click', ()=>{
+  if(WCS && typeof WCS.closeSettings === 'function') WCS.closeSettings();
+  else window.close();
+});
+
+document.querySelectorAll('[data-jump]').forEach(btn => {
+  btn.addEventListener('click', ()=>jumpToSection(btn.dataset.jump || ''));
+});
+
+$('manualBody').addEventListener('click', (ev)=>{
+  const copyBtn = ev.target && ev.target.closest ? ev.target.closest('[data-copy-code]') : null;
+  if(copyBtn){
+    const idx = parseInt(copyBtn.dataset.copyCode, 10);
+    if(!Number.isNaN(idx) && codeBlocksRaw[idx] !== undefined){
+      copyText(codeBlocksRaw[idx], '已复制代码块内容');
+    }
+    return;
+  }
+  const link = ev.target && ev.target.closest ? ev.target.closest('a[href^="#"]') : null;
+  if(link){
+    const rawId = decodeURIComponent((link.getAttribute('href') || '').slice(1));
+    const target = rawId ? document.getElementById(rawId) : null;
+    if(target){
+      ev.preventDefault();
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+});
+
+loadAppMeta();
+loadManual();
+</script>
+</body>
+</html>

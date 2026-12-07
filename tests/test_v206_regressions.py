@@ -311,18 +311,48 @@ class TestForegroundReassertionAcrossUnlockedSleeps(unittest.TestCase):
         class _SessItem:
             AutomationId = "session_item_g1"
             Name = "目标群"
+            ControlTypeName = "ListItemControl"
+            BoundingRectangle = types.SimpleNamespace(left=20, top=80, right=240, bottom=120)
 
-            def Click(self):
-                check_fg("session_item.Click")
-
-        class _SessList:
             def Exists(self, _t=0.2):
                 return True
 
+            def Click(self):
+                check_fg("search_item.Click")
+
+        class _SearchBox:
+            Name = "搜索"
+            BoundingRectangle = types.SimpleNamespace(left=20, top=20, right=220, bottom=52)
+
+            def __init__(self):
+                self._vp = _VP()
+                self._vp.val = ""
+
+            def Exists(self, _t=0.2):
+                return True
+
+            def Click(self):
+                check_fg("search_box.Click")
+
             def SetFocus(self):
-                check_fg("session_list.SetFocus")
+                check_fg("search_box.SetFocus")
+
+            def GetValuePattern(self):
+                return self._vp
+
+        class _SessList:
+            def __init__(self, search_box):
+                self._sb = search_box
+
+            def Exists(self, _t=0.2):
+                return bool((self._sb.GetValuePattern().Value or "").strip())
+
+            def SetFocus(self):
+                check_fg("search_list.SetFocus")
 
             def GetChildren(self):
+                if not self.Exists():
+                    return []
                 return [_SessItem()]
 
         class _FakeAuto:
@@ -330,10 +360,15 @@ class TestForegroundReassertionAcrossUnlockedSleeps(unittest.TestCase):
             def SendKeys(keys, waitTime=0.05):
                 check_fg(f"auto.SendKeys:{keys}")
 
+        search_box = _SearchBox()
+        search_list = _SessList(search_box)
+
         class _Root:
-            def EditControl(self, ClassName="", **_kw):
+            def EditControl(self, ClassName="", AutomationId="", **_kw):
                 if ClassName == "mmui::ChatInputField":
                     return _Field()
+                if ClassName == "mmui::XValidatorTextEdit" or AutomationId == "search_input":
+                    return search_box
                 return types.SimpleNamespace(Exists=lambda _t=0.2: False)
 
             def GroupControl(self, ClassName="", **_kw):
@@ -345,8 +380,8 @@ class TestForegroundReassertionAcrossUnlockedSleeps(unittest.TestCase):
                 return types.SimpleNamespace(Exists=lambda _t=0.2: False)
 
             def ListControl(self, AutomationId="", **_kw):
-                if AutomationId == "session_list":
-                    return _SessList()
+                if AutomationId == "search_list":
+                    return search_list
                 return types.SimpleNamespace(Exists=lambda _t=0.2: False)
 
         # 每次无锁 sleep 都模拟外部窗口抢走前台焦点（shared_fg["hwnd"] = 999）

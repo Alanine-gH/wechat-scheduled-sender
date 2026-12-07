@@ -161,8 +161,9 @@ class SimServerHandle:
             f.write(camp_raw)
 
         base_settings: Dict[str, Any] = {
-            "interval_min": 0.1,
-            "interval_max": 0.1,
+            "interval_unit": "seconds",
+            "interval_min": 1,
+            "interval_max": 1,
             "retry_times": 0,
             "retry_delay_seconds": 1,
             "verify_timeout": 4,

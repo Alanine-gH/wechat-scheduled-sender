@@ -12,7 +12,7 @@ import io
 import os
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 try:
     import win32clipboard
@@ -121,7 +121,30 @@ def set_image(path: str, lock: Any = None, retries: int = 3) -> bool:
         return False
 
 
-def set_files(paths, lock: Any = None, retries: int = 3) -> bool:
+def set_text(text: str, lock: Any = None, retries: int = 3) -> Optional[int]:
+    """把文本写入剪贴板（CF_UNICODETEXT=13）。成功返回写入代次 ``seq``，失败返回 ``None``。"""
+    if win32clipboard is None or text is None:
+        return None
+    payload = str(text)
+    cf_unicode = getattr(win32con, "CF_UNICODETEXT", 13) if win32con is not None else 13
+    try:
+        with _resolve_lock(lock):
+            if not _open_clipboard(retries=retries):
+                return None
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(cf_unicode, payload)
+                return _bump_seq()
+            finally:
+                try:
+                    win32clipboard.CloseClipboard()
+                except Exception:
+                    pass
+    except Exception:
+        return None
+
+
+def set_files(paths: Sequence[str], lock: Any = None, retries: int = 3) -> bool:
     """把一批文件放进剪贴板（CF_HDROP），相当于资源管理器里复制这些文件。
 
     微信收到 CF_HDROP 粘贴后，会当成「发送文件」处理。

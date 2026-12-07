@@ -89,8 +89,8 @@ class TestTier4Scenarios(unittest.TestCase):
                 # 3) Close panel, generate plan, start campaign
                 page.click("#mselBtn")
                 page.wait_for("!document.querySelector('#mselPanel')?.classList.contains('open')", timeout=3.0)
-                page.set_input_value("#iMin", "0.01")
-                page.set_input_value("#iMax", "0.01")
+                page.set_input_value("#iMin", "1")
+                page.set_input_value("#iMax", "1")
                 page.click("#genPlan")
                 page.wait_for("document.querySelector('#planSum')?.textContent?.includes('覆盖 4 个目标')", timeout=6.0)
                 page.click("#startBtn")
@@ -469,8 +469,8 @@ class TestTier4Scenarios(unittest.TestCase):
                 )
 
                 # 4) Launch both concurrently via #startDualBtn
-                page.set_input_value("#iMin", "0.01")
-                page.set_input_value("#iMax", "0.01")
+                page.set_input_value("#iMin", "1")
+                page.set_input_value("#iMax", "1")
                 page.click("#startDualBtn")
 
                 # Wait for async validate -> plan -> /api/start {jobs} to register both slots first
@@ -545,8 +545,8 @@ class TestTier4Scenarios(unittest.TestCase):
                 page.click(sel_all)
                 page.click("#mselBtn")
                 page.wait_for("!document.querySelector('#mselPanel')?.classList.contains('open')", timeout=3.0)
-                page.set_input_value("#iMin", "0.3")
-                page.set_input_value("#iMax", "0.3")
+                page.set_input_value("#iMin", "18")
+                page.set_input_value("#iMax", "18")
                 page.click("#startBtn")
 
                 # Wait until Account A is visibly running in #acctProgressBox and #startBtn is disabled on A
@@ -573,8 +573,8 @@ class TestTier4Scenarios(unittest.TestCase):
                 page.click(sel_all)
                 page.click("#mselBtn")
                 page.wait_for("!document.querySelector('#mselPanel')?.classList.contains('open')", timeout=3.0)
-                page.set_input_value("#iMin", "0.01")
-                page.set_input_value("#iMax", "0.01")
+                page.set_input_value("#iMin", "1")
+                page.set_input_value("#iMax", "1")
                 page.click("#startBtn")
 
                 # Wait for both accounts to be visible in #acctProgressBox

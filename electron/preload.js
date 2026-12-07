@@ -32,6 +32,10 @@ contextBridge.exposeInMainWorld('__WCS__', {
   setAutostart: (on) => ipcRenderer.invoke('wcs:set-autostart', !!on),
   // 打开独立设置窗口（单例，已开则聚焦）
   openSettings: () => ipcRenderer.invoke('wcs:open-settings'),
+  // 打开使用手册窗口（单例，已开则聚焦）与读取手册内容 / 打开 PDF
+  openManual: () => ipcRenderer.invoke('wcs:open-manual'),
+  readManual: () => ipcRenderer.invoke('wcs:read-manual'),
+  openManualPdf: () => ipcRenderer.invoke('wcs:open-manual-pdf'),
   // 打开更新下载目录里的安装包所在文件夹（主进程校验路径白名单）
   openPath: (p) => ipcRenderer.invoke('wcs:open-path', String(p || '')),
   // 安装更新：主进程弹确认框，确认后停边车、退出本程序、延迟启动安装包
