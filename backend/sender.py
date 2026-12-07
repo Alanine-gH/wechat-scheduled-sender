@@ -1059,6 +1059,7 @@ class SendEngine:
         interaction_lock: Any = None,
         db: Any = None,
         silent_send: bool = True,
+        silent_hook: bool = True,
     ):
         # 兼容极少数把 should_stop 当作第 2 个位置参数的旧调用
         if callable(account) and should_stop is None:
@@ -1072,6 +1073,8 @@ class SendEngine:
         self.db = db
         self.interaction_lock = interaction_lock if interaction_lock is not None else INTERACTION_LOCK
         self.silent_send = bool(silent_send)
+        self.silent_hook = bool(silent_hook)
+        self._send_count = 0
 
         resolved_hwnd = hwnd
         if not resolved_hwnd and self.account:
@@ -1108,12 +1111,17 @@ class SendEngine:
         # 取消回调：一次发送最长可能几十秒，不能只在「两条之间」判停止，
         # 必须能在发送过程内部被叫停（否则点了停止还会继续发下一条）。
         self.should_stop = should_stop or (lambda: False)
-        init_state = capture_window_state(self.hwnd) if self.silent_send else None
+        import silent_hook as _sh
+        init_ctx = _sh.enter_silent_session(
+            self.hwnd,
+            silent_send=self.silent_send,
+            use_hook=self.silent_hook,
+            lock=self._lock(),
+        )
         try:
             self._ensure_uia()
         finally:
-            if init_state is not None:
-                restore_window_state(self.hwnd, init_state, lock=self._lock())
+            _sh.exit_silent_session(init_ctx, lock=self._lock())
 
     def cancelled(self) -> bool:
         try:
@@ -2588,7 +2596,15 @@ class SendEngine:
         """
         res: Dict[str, Any] = {"target": display or target, "ok": False}
         use_silent = getattr(self, "silent_send", False) if silent is None else bool(silent)
-        win_state = capture_window_state(self.hwnd) if use_silent else None
+        use_hook = bool(getattr(self, "silent_hook", True))
+        import silent_hook as _sh
+        s_ctx = _sh.enter_silent_session(
+            self.hwnd,
+            silent_send=use_silent,
+            use_hook=use_hook,
+            lock=self._lock(),
+        )
+        res["silent_tier"] = s_ctx.get("tier")
         restored_win = False
         try:
             # 取消检查要放在最前面：一条发送最长可能几十秒，
@@ -2717,11 +2733,20 @@ class SendEngine:
 
             shot_taken = False
             if shot_path and (cleared or not verify):
+                if s_ctx.get("tier") in (_sh.TIER_1_CLOAK, _sh.TIER_2_LAYERED):
+                    # 截图前先临时解除隐身/半透明，保证抓到完整聊天画面后再恢复原窗口
+                    _sh.exit_silent_session(
+                        {"tier": s_ctx["tier"], "hwnd": self.hwnd, "orig_ex": s_ctx.get("orig_ex"), "win_state": None},
+                        lock=self._lock(),
+                    )
                 res["shot"] = shot_path if capture_window(self.hwnd, shot_path) else None
                 shot_taken = True
+                if s_ctx.get("win_state") is not None:
+                    restore_window_state(self.hwnd, s_ctx["win_state"], lock=self._lock())
+                restored_win = True
 
-            if use_silent and win_state is not None and not restored_win:
-                restore_window_state(self.hwnd, win_state, lock=self._lock())
+            if not restored_win:
+                _sh.exit_silent_session(s_ctx, lock=self._lock())
                 restored_win = True
 
             verified = False
@@ -2743,8 +2768,8 @@ class SendEngine:
                 if use_silent and restored_win:
                     ensure_window_visible(self.hwnd, lock=self._lock(), fast_if_visible=True)
                 res["shot"] = shot_path if capture_window(self.hwnd, shot_path) else None
-                if use_silent and win_state is not None:
-                    restore_window_state(self.hwnd, win_state, lock=self._lock())
+                if use_silent and s_ctx.get("win_state") is not None:
+                    restore_window_state(self.hwnd, s_ctx["win_state"], lock=self._lock())
 
             # 输入框已清空 = 微信把内容发走了（文字/图片/文件都适用）
             if cleared or verified or media_verified:
@@ -2758,8 +2783,10 @@ class SendEngine:
             res["error"] = str(exc)
             return res
         finally:
-            if use_silent and win_state is not None and not restored_win:
-                restore_window_state(self.hwnd, win_state, lock=self._lock())
+            if not restored_win:
+                _sh.exit_silent_session(s_ctx, lock=self._lock())
+            self._send_count = getattr(self, "_send_count", 0) + 1
+            _sh.trim_memory(deep=(self._send_count % 20 == 0))
 
 
 def get_live_session_snapshot(hwnd: Optional[int] = None, lock: Any = None) -> Dict[str, Any]:

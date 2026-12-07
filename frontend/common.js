@@ -52,6 +52,68 @@ async function api(path, opts){
 const WEEKDAYS = [['mon','周一'],['tue','周二'],['wed','周三'],['thu','周四'],
                   ['fri','周五'],['sat','周六'],['sun','周日']];
 
+/* ---------- 深/浅色液态玻璃主题 ---------- */
+function getSavedTheme(){
+  try{
+    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('wcs_theme') : '';
+    if(saved === 'dark' || saved === 'light') return saved;
+  }catch(_){}
+  try{
+    if(typeof window !== 'undefined' && typeof window.matchMedia === 'function'){
+      if(window.matchMedia('(prefers-color-scheme: light)').matches) return 'light';
+    }
+  }catch(_){}
+  return 'dark';
+}
+
+function applyTheme(theme){
+  const t = theme === 'light' ? 'light' : 'dark';
+  try{
+    if(typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.setAttribute === 'function'){
+      document.documentElement.setAttribute('data-theme', t);
+    }
+  }catch(_){}
+  try{
+    if(typeof localStorage !== 'undefined') localStorage.setItem('wcs_theme', t);
+  }catch(_){}
+  try{
+    if(typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'){
+      document.querySelectorAll('[data-theme-toggle]').forEach(btn => {
+        btn.textContent = t === 'light' ? '☾ 深色玻璃' : '☀ 浅色玻璃';
+        btn.setAttribute('aria-pressed', t === 'light' ? 'true' : 'false');
+        btn.setAttribute('title', t === 'light' ? '切换到深色夜景玻璃模式' : '切换到浅色日光玻璃模式');
+      });
+    }
+  }catch(_){}
+  return t;
+}
+
+function toggleTheme(){
+  let cur = 'dark';
+  try{
+    if(typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.getAttribute === 'function'){
+      cur = document.documentElement.getAttribute('data-theme') || getSavedTheme();
+    }
+  }catch(_){}
+  return applyTheme(cur === 'light' ? 'dark' : 'light');
+}
+
+(function initTheme(){
+  applyTheme(getSavedTheme());
+  try{
+    if(typeof document !== 'undefined' && typeof document.addEventListener === 'function'){
+      document.addEventListener('DOMContentLoaded', () => {
+        applyTheme(getSavedTheme());
+        if(typeof document.querySelectorAll === 'function'){
+          document.querySelectorAll('[data-theme-toggle]').forEach(btn => {
+            btn.addEventListener('click', toggleTheme);
+          });
+        }
+      });
+    }
+  }catch(_){}
+})();
+
 /* ---------- 设置面板 ---------- */
 let settingsSchema = [];
 

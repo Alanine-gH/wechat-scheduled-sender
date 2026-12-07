@@ -135,6 +135,12 @@ if (pr.status !== 0) {
 }
 process.stdout.write((pr.stdout || '').trimEnd() + '\n');
 
+const cloakDllSrc = path.join(projectDir, 'backend', 'wcs_cloak_x64.dll');
+if (fs.existsSync(cloakDllSrc)) {
+  fs.copyFileSync(cloakDllSrc, path.join(protectedDir, 'wcs_cloak_x64.dll'));
+  process.stdout.write('[build] 已打包隐身辅助 DLL: wcs_cloak_x64.dll\n');
+}
+
 function restore() {
   if (restored) return;
   restored = true;

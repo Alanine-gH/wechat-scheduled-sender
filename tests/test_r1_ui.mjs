@@ -1091,4 +1091,48 @@ describe('R2 integer-second UI, common.js settingsField, hydration & preview', (
     assert.equal(electronCalls, 1);
     assert.equal(h.openCalls.length, 1);
   });
+
+  it('provides Dark/Light Liquid Glass tokens, 3-layer shadows, and theme toggle across all pages', () => {
+    const css = fs.readFileSync(path.join(ROOT, 'frontend', 'common.css'), 'utf8');
+    assert.ok(css.includes('[data-theme="dark"]'));
+    assert.ok(css.includes('[data-theme="light"]'));
+    assert.ok(css.includes('#0b1322'));
+    assert.ok(css.includes('#e4b863'));
+    assert.ok(css.includes('blur(40px) saturate(180%)'));
+    assert.ok(css.includes('inset 0 1px 0'));
+    assert.ok(css.includes('inset 0 -1px 0'));
+    assert.ok(css.includes('prefers-reduced-motion'));
+
+    for (const pageFile of ['index.html', 'settings.html', 'help.html']) {
+      const pageHtml = fs.readFileSync(path.join(ROOT, 'frontend', pageFile), 'utf8');
+      assert.ok(pageHtml.includes('data-theme-toggle'), `${pageFile} missing theme toggle button`);
+    }
+
+    const commonJs = fs.readFileSync(path.join(ROOT, 'frontend', 'common.js'), 'utf8');
+    const store = {};
+    let curTheme = 'dark';
+    const fakeDoc = {
+      documentElement: {
+        setAttribute: (_k, v) => { curTheme = v; },
+        getAttribute: () => curTheme
+      },
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    };
+    const sandbox = {
+      window: { __WCS__: null },
+      document: fakeDoc,
+      localStorage: {
+        getItem: (k) => store[k] || null,
+        setItem: (k, v) => { store[k] = v; }
+      },
+      fetch: async () => ({ ok: true, json: async () => ({}) })
+    };
+    vm.runInNewContext(commonJs, sandbox);
+    assert.equal(curTheme, 'dark');
+    assert.equal(sandbox.toggleTheme(), 'light');
+    assert.equal(store.wcs_theme, 'light');
+    assert.equal(sandbox.toggleTheme(), 'dark');
+    assert.equal(store.wcs_theme, 'dark');
+  });
 });

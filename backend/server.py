@@ -1304,11 +1304,13 @@ def _run_plan(plan: dict, account: Optional[str] = None,
             # 会直接判违规。「等待间隔不互相阻塞」由「退避睡眠在锁外」
             # 保证（send_to/ensure_alive 已把 sleep 移出锁外），不需要
             # 靠分离锁来实现。
+            _cfg_now = schedule_config()
             engine = SendEngine(
                 account=account,
                 interaction_lock=INTERACTION_LOCK,
                 should_stop=lambda: not st["running"],
-                silent_send=bool(schedule_config().get("silent_send", True)))
+                silent_send=bool(_cfg_now.get("silent_send", True)),
+                silent_hook=bool(_cfg_now.get("silent_hook", True)))
         wx_ver = (
             (sender.detect_wechat_version() or "未知")
             if type(engine).__name__ == "SendEngine" else "stub"

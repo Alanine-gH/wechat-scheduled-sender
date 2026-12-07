@@ -18,25 +18,25 @@
   /* 顶部粘性操作条。
      不用 position:fixed —— 在长页面里它会一直压住内容，整页截图时还会
      错位到页面中部（实测）。sticky 跟随文档流，滚到顶就吸附，行为确定。 */
-  .phead{position:sticky;top:0;z-index:30;
-    background:rgba(247,248,250,.96);backdrop-filter:blur(8px);
-    padding:14px 0 12px;margin-bottom:6px;
-    border-bottom:1px solid var(--line)}
-  .phead h1{font-size:22px;margin:0 0 4px;letter-spacing:-.3px}
+  .phead{position:sticky;top:10px;z-index:30;
+    background:var(--panel);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);
+    padding:16px 20px 14px;margin-bottom:14px;border-radius:var(--radius-panel);
+    border:1px solid var(--line);box-shadow:var(--shadow)}
+  .phead h1{font-size:22px;margin:0 0 4px;letter-spacing:-.02em}
   .phead .sub{color:var(--ink2);font-size:12.5px;margin:0}
   .phead .bar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin-top:10px}
   .phead .bar .pill{margin-left:auto}
 
-  /* 设置分组：每组一张卡 */
-  .sgroup{margin-top:14px;background:var(--panel);border:1px solid var(--line);
-    border-radius:var(--radius);padding:14px 16px 10px;box-shadow:var(--shadow);
-    animation:rise .5s var(--ease) both}
-  .sgtitle{font-size:12.5px;font-weight:650;color:#1f2937;letter-spacing:.3px;
-    padding-bottom:6px;border-bottom:1px solid #f1f3f7;margin-bottom:4px}
-  .srow{display:flex;align-items:flex-start;gap:14px;padding:9px 0;border-bottom:1px solid #f7f8fb}
+  /* 设置分组：每组一张玻璃卡 */
+  .sgroup{margin-top:14px;background:var(--panel);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);
+    border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px 12px;box-shadow:var(--shadow);
+    animation:rise 500ms var(--ease) both}
+  .sgtitle{font-size:13px;font-weight:600;color:var(--ink);letter-spacing:.02em;
+    padding-bottom:8px;border-bottom:1px solid var(--line-soft);margin-bottom:4px}
+  .srow{display:flex;align-items:flex-start;gap:14px;padding:10px 0;border-bottom:1px solid var(--line-soft)}
   .srow:last-child{border-bottom:0}
-  .slabel{width:172px;flex:none;font-size:12px;color:var(--ink2);padding-top:5px}
-  .slabel .k{font-size:11px;color:#9aa1b2;line-height:1.5;margin-top:2px}
+  .slabel{width:176px;flex:none;font-size:12px;color:var(--ink2);padding-top:5px}
+  .slabel .k{font-size:11px;color:var(--ink-muted);line-height:1.5;margin-top:2px}
   .sctl{flex:1;min-width:0}
 
   /* 小屏：标签换行到控件上方，避免挤压 */
@@ -50,7 +50,10 @@
 <div class="wrap">
 
   <div class="phead">
-    <h1>设置</h1>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <h1>设置</h1>
+      <button class="theme-btn" id="themeToggleBtn" data-theme-toggle type="button">☀ 浅色玻璃</button>
+    </div>
     <p class="sub">全部设置集中在这里。改动直接写入本地
       <code>data/settings.json</code>，非法值会被拒绝并说明原因。</p>
     <div class="bar">
