@@ -2192,6 +2192,33 @@ class SendEngine:
                     if did_attempt:
                         saw_header_mismatch = True
 
+            # Step 4.5: 若原生搜索未命中但目标就在当前可见会话列表（如置顶「测试」群），做一次快速会话列表兜底
+            if not self.cancelled():
+                try:
+                    slst = self._session_list()
+                    if slst is not None and hasattr(slst, "GetChildren"):
+                        for sit in (slst.GetChildren() or [])[:30]:
+                            s_aid = (getattr(sit, "AutomationId", None) or "").strip()
+                            s_uname = s_aid[len("session_item_"):].strip() if s_aid.startswith("session_item_") else ""
+                            if uname and s_uname and s_uname != uname:
+                                continue
+                            s_names = self._extract_item_names(sit)
+                            score = max((self._titles_match(sn, [kw, display or ""]) for sn in s_names), default=0) if hasattr(self, "_titles_match") else _titles_match(s_names[0] if s_names else "", [kw, display or ""])
+                            if (uname and s_uname == uname) or score >= 2:
+                                with self._lock():
+                                    self._reassert_foreground()
+                                    _click_control(sit, hwnd=self.hwnd)
+                                if self._verify_chat(kw, display, timeout=1.5):
+                                    self._last_opened_username = uname or (s_uname if self._is_id_suffix(s_uname) else None)
+                                    if self._panel_present():
+                                        self._escape_panels(2)
+                                    self.last_open_error = None
+                                    self.last_open_reason = None
+                                    search_touched = False
+                                    return True, ""
+                except Exception:
+                    pass
+
             # Step 5: 失败统一清理搜索框并给出明确诊断 token
             if search_touched:
                 self._cleanup_search_ui()
@@ -2650,6 +2677,22 @@ class SendEngine:
             else:
                 opened = bool(opened_res)
                 open_err = str(self.last_open_error or "")
+
+            # 若在 Tier 1/2（隐身/透明）下打开会话失败，立即自动降级到 Tier 3（可见归位）重试一次
+            if not opened and not self.cancelled() and s_ctx.get("tier") in (_sh.TIER_1_CLOAK, _sh.TIER_2_LAYERED):
+                _sh.degrade_to_tier3(s_ctx, lock=self._lock())
+                res["silent_tier"] = s_ctx.get("tier")
+                self._skip_ensure_alive = True
+                try:
+                    opened_res = self.open_chat(target, display=display, username=username)
+                finally:
+                    self._skip_ensure_alive = False
+                if isinstance(opened_res, tuple):
+                    opened = bool(opened_res[0])
+                    open_err = str(opened_res[1] or "") if len(opened_res) > 1 else ""
+                else:
+                    opened = bool(opened_res)
+                    open_err = str(self.last_open_error or "")
             if not opened:
                 if self.cancelled():
                     res["error"] = "已取消"

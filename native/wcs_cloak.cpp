@@ -27,6 +27,8 @@ enum WcsCmd {
 
 static UINT      g_ctl_msg    = 0;
 static HWND      g_cloak_hwnd = NULL;
+static LONG_PTR  g_orig_ex    = 0;
+static BOOL      g_has_orig_ex = FALSE;
 static HWND      g_spoof_hwnd = NULL;
 static DWORD     g_ui_tid     = 0;
 static BOOL      g_iat_active = FALSE;
@@ -164,6 +166,29 @@ static void EnsureMsgRegistered(void) {
     }
 }
 
+static void ApplyInProcessInvisible(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (!g_has_orig_ex) {
+        g_orig_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        g_has_orig_ex = TRUE;
+    }
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, g_orig_ex | WS_EX_LAYERED);
+    SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+    g_cloak_hwnd = hwnd;
+}
+
+static void RestoreInProcessVisible(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (g_has_orig_ex) {
+        if (!(g_orig_ex & WS_EX_LAYERED)) {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, g_orig_ex);
+        g_has_orig_ex = FALSE;
+    }
+    if (g_cloak_hwnd == hwnd) g_cloak_hwnd = NULL;
+}
+
 extern "C" __declspec(dllexport) LRESULT CALLBACK WcsCallWndProc(int nCode, WPARAM wParam, LPARAM lParam) {
     EnsureMsgRegistered();
     if (nCode >= 0 && lParam && g_ctl_msg) {
@@ -176,10 +201,9 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK WcsCallWndProc(int nCode, WPAR
                     break;
                 }
                 case CMD_CLOAK_ON: {
-                    BOOL cloak = TRUE;
-                    HRESULT hr = DwmSetWindowAttribute(cwp->hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
-                    if (SUCCEEDED(hr)) {
-                        g_cloak_hwnd = cwp->hwnd;
+                    ApplyInProcessInvisible(cwp->hwnd);
+                    LONG_PTR cur = GetWindowLongPtrW(cwp->hwnd, GWL_EXSTYLE);
+                    if (cur & WS_EX_LAYERED) {
                         if (cwp->lParam) {
                             InstallIatHooks();
                             g_spoof_hwnd = cwp->hwnd;
@@ -191,10 +215,8 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK WcsCallWndProc(int nCode, WPAR
                     break;
                 }
                 case CMD_CLOAK_OFF: {
-                    BOOL cloak = FALSE;
-                    DwmSetWindowAttribute(cwp->hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+                    RestoreInProcessVisible(cwp->hwnd);
                     g_spoof_hwnd = NULL;
-                    if (g_cloak_hwnd == cwp->hwnd) g_cloak_hwnd = NULL;
                     RemovePropW(cwp->hwnd, WCS_PROP_ACK);
                     break;
                 }
@@ -233,8 +255,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
         EnsureMsgRegistered();
     } else if (reason == DLL_PROCESS_DETACH) {
         if (g_cloak_hwnd && IsWindow(g_cloak_hwnd)) {
-            BOOL cloak = FALSE;
-            DwmSetWindowAttribute(g_cloak_hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+            RestoreInProcessVisible(g_cloak_hwnd);
             RemovePropW(g_cloak_hwnd, WCS_PROP_ACK);
         }
         RemoveIatHooks();

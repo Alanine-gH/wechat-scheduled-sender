@@ -185,7 +185,7 @@ def _try_enable_tier2_layered(hwnd: int) -> Optional[int]:
     try:
         u32 = ctypes.windll.user32
         orig_ex = int(u32.GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE))
-        new_ex = orig_ex | WS_EX_LAYERED | WS_EX_TOOLWINDOW
+        new_ex = orig_ex | WS_EX_LAYERED
         u32.SetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE, ctypes.c_ssize_t(new_ex))
         cur_ex = int(u32.GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE))
         if not (cur_ex & WS_EX_LAYERED):
@@ -249,6 +249,25 @@ def enter_silent_session(
         "orig_ex": orig_ex,
         "hwnd": hwnd,
     }
+
+
+def degrade_to_tier3(ctx: Optional[Dict[str, Any]], lock: Any = None) -> None:
+    """运行期从 Tier 1/2 自动降级到 Tier 3（保持当前窗口醒着，仅解除隐身/透明）。"""
+    if not ctx:
+        return
+    tier = ctx.get("tier")
+    if tier not in (TIER_1_CLOAK, TIER_2_LAYERED):
+        return
+    hwnd = int(ctx.get("hwnd") or 0)
+    import sender as _sender_mod
+
+    with _sender_mod._resolve_lock(lock):
+        if tier == TIER_1_CLOAK:
+            _disable_tier1(hwnd)
+        elif tier == TIER_2_LAYERED:
+            _disable_tier2_layered(hwnd, ctx.get("orig_ex"))
+    ctx["tier"] = TIER_3_RESTORE
+    ctx["orig_ex"] = None
 
 
 def exit_silent_session(ctx: Optional[Dict[str, Any]], lock: Any = None) -> None:

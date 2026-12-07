@@ -1507,6 +1507,46 @@ class TestSilentSendAndTrayRestore(unittest.TestCase):
 
         sh.trim_memory(deep=True)
 
+        # 4) 运行期降级：Tier 1 下 open_chat 超时失败 -> 自动调用 degrade_to_tier3 并以 Tier 3 重试成功
+        eng = object.__new__(sender_mod.SendEngine)
+        eng.hwnd = 201
+        eng.account = "acc_a"
+        eng.db = None
+        eng.db_dir = None
+        eng.interaction_lock = sender_mod.threading.RLock()
+        eng.should_stop = lambda: False
+        eng.silent_send = True
+        eng.silent_hook = True
+        eng._send_count = 0
+        eng._client_type = "4x"
+        eng._last_opened_username = None
+        eng.last_open_error = None
+        eng.last_open_reason = None
+        eng.last_session_error = None
+
+        open_calls = []
+        def fake_open(*a, **k):
+            open_calls.append(len(open_calls))
+            if len(open_calls) == 1:
+                return (False, "search_timeout")
+            return (True, "")
+
+        with mock.patch.object(sh, "enter_silent_session", return_value={"tier": sh.TIER_1_CLOAK, "hwnd": 201, "orig_ex": None, "win_state": {"prev_fg": 999, "was_iconic": False, "was_visible": False}}), \
+                mock.patch.object(sh, "degrade_to_tier3", side_effect=lambda c, lock=None: c.update({"tier": sh.TIER_3_RESTORE})) as mock_deg, \
+                mock.patch.object(sh, "exit_silent_session"), \
+                mock.patch.object(eng, "ensure_alive"), \
+                mock.patch.object(eng, "open_chat", side_effect=fake_open), \
+                mock.patch.object(eng, "clear_input"), \
+                mock.patch.object(eng, "input_is_empty", return_value=True), \
+                mock.patch.object(eng, "send_text", return_value=True), \
+                mock.patch.object(eng, "_send_button", return_value=None), \
+                mock.patch.object(eng, "verify_in_db", return_value=True):
+            res_deg = eng.send_to("测试", "你好", username="grp@chatroom")
+        self.assertTrue(res_deg["ok"])
+        self.assertEqual(res_deg["silent_tier"], sh.TIER_3_RESTORE)
+        self.assertEqual(len(open_calls), 2)
+        mock_deg.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
