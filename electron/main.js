@@ -21,6 +21,7 @@
 const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
@@ -50,6 +51,12 @@ const DEFAULT_DATA_ROOT = path.join(APP_PARENT, 'WeChatSender-Data');
 // 自定义数据根记在同级的引导文件里。它必须在「安装目录之外」，
 // 否则升级时同样会被 NSIS 删掉，配置本身也就丢了。
 const DATA_ROOT_POINTER = path.join(APP_PARENT, 'WeChatSender-Data.location.json');
+// 若用户仍将软件装在 Program Files 等受保护目录，同级目录无写权限时自动退回到用户本地目录
+const LOCAL_APPDATA_BASE = process.env.LOCALAPPDATA || (() => {
+  try { return app.getPath('appData'); } catch (e) { return os.tmpdir(); }
+})();
+const FALLBACK_DATA_ROOT = path.join(LOCAL_APPDATA_BASE, 'WeChatSender-Data');
+const FALLBACK_POINTER = path.join(LOCAL_APPDATA_BASE, 'WeChatSender-Data.location.json');
 const USER_DIR_NAMES = ['data', 'logs', 'shots', 'cache', 'tmp', 'runtime'];
 
 function ensureDir(p) {
@@ -70,22 +77,24 @@ function isWritable(dir) {
 }
 
 function readDataRootPointer() {
-  try {
-    const v = JSON.parse(fs.readFileSync(DATA_ROOT_POINTER, 'utf8'));
-    const p = typeof v === 'string' ? v : (v && v.dataRoot);
-    return p ? path.resolve(String(p)) : '';
-  } catch (e) {
-    return '';
+  for (const ptr of [DATA_ROOT_POINTER, FALLBACK_POINTER]) {
+    try {
+      const v = JSON.parse(fs.readFileSync(ptr, 'utf8'));
+      const p = typeof v === 'string' ? v : (v && v.dataRoot);
+      if (p) return path.resolve(String(p));
+    } catch (e) { /* try next */ }
   }
+  return '';
 }
 
 function resolveDataRoot() {
   if (IS_DEV) return APP_DIR;               // 开发模式不动，免得污染项目外面
-  // 优先级：环境变量 > 引导文件 > 默认同级目录
+  // 优先级：环境变量 > 引导文件 > 默认同级目录 > LocalAppData 兜底（兼容 Program Files）
   const candidates = [
     (process.env.WCS_DATA_ROOT || '').trim(),
     readDataRootPointer(),
     DEFAULT_DATA_ROOT,
+    FALLBACK_DATA_ROOT,
   ];
   for (const c of candidates) {
     if (!c) continue;
@@ -94,7 +103,7 @@ function resolveDataRoot() {
     if (p === APP_DIR || p.startsWith(APP_DIR + path.sep)) continue;
     if (isWritable(p)) return p;
   }
-  return DEFAULT_DATA_ROOT;
+  return FALLBACK_DATA_ROOT;
 }
 
 const DATA_ROOT = resolveDataRoot();
@@ -430,8 +439,11 @@ function registerIpc() {
       // 空串 = 恢复默认：删掉引导文件即可。
       // 不能用 path.resolve('')（那会解析成当前工作目录）当路径写进去。
       if (!raw) {
-        try { fs.unlinkSync(DATA_ROOT_POINTER); } catch (e) { /* 不存在就算了 */ }
-        return { ok: true, root: DEFAULT_DATA_ROOT, needRestart: true,
+        for (const ptr of [DATA_ROOT_POINTER, FALLBACK_POINTER]) {
+          try { fs.unlinkSync(ptr); } catch (e) { /* 不存在就算了 */ }
+        }
+        const resetRoot = isWritable(DEFAULT_DATA_ROOT) ? DEFAULT_DATA_ROOT : FALLBACK_DATA_ROOT;
+        return { ok: true, root: resetRoot, needRestart: true,
                  note: '已恢复默认，重启后生效；原有数据不会自动移动' };
       }
       const want = path.resolve(raw);
@@ -439,9 +451,15 @@ function registerIpc() {
         return { ok: false, error: '数据目录不能设在安装目录里（升级会被删除）' };
       }
       if (!isWritable(want)) return { ok: false, error: '该目录不可写' };
-      ensureDir(APP_PARENT);
-      fs.writeFileSync(DATA_ROOT_POINTER,
-        JSON.stringify({ dataRoot: want }, null, 2), 'utf8');
+      const pointerContent = JSON.stringify({ dataRoot: want }, null, 2);
+      try {
+        ensureDir(APP_PARENT);
+        fs.writeFileSync(DATA_ROOT_POINTER, pointerContent, 'utf8');
+      } catch (e) {
+        // Program Files 等受保护目录无写权限时，退回到 LocalAppData 保存引导文件
+        ensureDir(LOCAL_APPDATA_BASE);
+        fs.writeFileSync(FALLBACK_POINTER, pointerContent, 'utf8');
+      }
       return { ok: true, root: want, needRestart: true,
                note: '下次启动生效；当前数据不会自动移动，请自行迁移或保持原路径' };
     } catch (e) {
