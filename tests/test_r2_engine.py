@@ -1334,5 +1334,125 @@ class TestDoctorMultiInstance(unittest.TestCase):
             self.assertIn("1/2", w_res["detail"])
 
 
+class TestSilentSendAndTrayRestore(unittest.TestCase):
+    def test_find_wechat_windows_discovers_and_restores_hidden_tray_window(self):
+        state = {"visible": False, "iconic": False, "rect": (0, 0, 0, 0)}
+        calls = []
+
+        def show_window(h, cmd):
+            calls.append((h, cmd))
+            if cmd in (5, 9):
+                state["visible"] = True
+                state["rect"] = (0, 0, 900, 650)
+            elif cmd == 0:
+                state["visible"] = False
+            return True
+
+        fake_w32 = types.SimpleNamespace(
+            EnumWindows=lambda cb, _: cb(201, None),
+            GetClassName=lambda h: "Qt51514QWindowIcon",
+            GetWindowText=lambda h: "微信",
+            GetWindowRect=lambda h: state["rect"],
+            IsIconic=lambda h: state["iconic"],
+            IsWindowVisible=lambda h: state["visible"],
+            ShowWindow=show_window,
+        )
+        fake_w32con = types.SimpleNamespace(SW_HIDE=0, SW_SHOW=5, SW_RESTORE=9)
+        fake_proc = types.SimpleNamespace(GetWindowThreadProcessId=lambda h: (1, 5555))
+
+        with mock.patch.object(sender_mod, "win32gui", fake_w32), \
+                mock.patch.object(sender_mod, "win32con", fake_w32con), \
+                mock.patch.object(sender_mod, "win32process", fake_proc), \
+                mock.patch.object(sender_mod.time, "sleep"):
+            # restore=False, include_iconic=True -> 发现托盘隐藏窗口但不弹窗
+            hidden_found = sender_mod.find_wechat_windows(restore=False, include_iconic=True)
+            self.assertEqual(len(hidden_found), 1)
+            self.assertEqual(hidden_found[0]["hwnd"], 201)
+            self.assertTrue(hidden_found[0]["is_hidden"])
+            self.assertEqual(calls, [])
+
+            # restore=True -> 唤醒托盘窗口并拿到正常尺寸
+            restored = sender_mod.find_wechat_windows(restore=True)
+            self.assertEqual(len(restored), 1)
+            self.assertEqual(restored[0]["rect"], (0, 0, 900, 650))
+            self.assertEqual(calls, [(201, 5), (201, 9)])
+
+    def test_restore_window_state_handles_tray_iconic_and_background(self):
+        events = []
+        fake_w32 = types.SimpleNamespace(
+            IsWindow=lambda h: h in (201, 999),
+            GetForegroundWindow=lambda: 999,
+            IsIconic=lambda h: False,
+            IsWindowVisible=lambda h: False,
+            ShowWindow=lambda h, cmd: events.append(("show", h, cmd)) or True,
+            SetWindowPos=lambda h, after, *a: events.append(("pos", h, after)) or True,
+            SetForegroundWindow=lambda h: events.append(("fg", h)) or True,
+        )
+        fake_w32con = types.SimpleNamespace(
+            SW_HIDE=0, SW_MINIMIZE=6, HWND_BOTTOM=1,
+            SWP_NOMOVE=2, SWP_NOSIZE=1, SWP_NOACTIVATE=16,
+        )
+        with mock.patch.object(sender_mod, "win32gui", fake_w32), \
+                mock.patch.object(sender_mod, "win32con", fake_w32con):
+            # 1) 原来在托盘（was_visible=False）-> SW_HIDE + 恢复原前台 999
+            st = sender_mod.capture_window_state(201)
+            self.assertEqual(st, {"prev_fg": 999, "was_iconic": False, "was_visible": False})
+            sender_mod.restore_window_state(201, st)
+            self.assertEqual(events, [("show", 201, 0), ("fg", 999)])
+
+            # 2) 原来最小化（was_visible=True, was_iconic=True）-> SW_MINIMIZE + 恢复 999
+            events.clear()
+            sender_mod.restore_window_state(201, {"prev_fg": 999, "was_iconic": True, "was_visible": True})
+            self.assertEqual(events, [("show", 201, 6), ("fg", 999)])
+
+            # 3) 原来可见但在用户窗口后面 -> HWND_BOTTOM + 恢复 999
+            events.clear()
+            sender_mod.restore_window_state(201, {"prev_fg": 999, "was_iconic": False, "was_visible": True})
+            self.assertEqual(events, [("pos", 201, 1), ("fg", 999)])
+
+    def test_send_to_silent_mode_restores_window_before_db_verify_and_on_error(self):
+        import settings as settings_mod
+        self.assertTrue(settings_mod.DEFAULTS["silent_send"])
+        self.assertIn("silent_send", settings_mod.SCHEMA_KEYS)
+
+        eng = object.__new__(sender_mod.SendEngine)
+        eng.hwnd = 201
+        eng.account = "acc_a"
+        eng.db = None
+        eng.db_dir = None
+        eng.interaction_lock = sender_mod.threading.RLock()
+        eng.should_stop = lambda: False
+        eng.silent_send = True
+        eng._client_type = "4x"
+        eng._last_opened_username = None
+        eng.last_open_error = None
+        eng.last_open_reason = None
+        eng.last_session_error = None
+
+        order = []
+        with mock.patch.object(sender_mod, "capture_window_state", return_value={"prev_fg": 999, "was_iconic": False, "was_visible": False}), \
+                mock.patch.object(sender_mod, "restore_window_state", side_effect=lambda *a, **k: order.append("restore")), \
+                mock.patch.object(eng, "ensure_alive", side_effect=lambda: order.append("ensure")), \
+                mock.patch.object(eng, "open_chat", side_effect=lambda *a, **k: (order.append("open"), (True, ""))[1]), \
+                mock.patch.object(eng, "clear_input"), \
+                mock.patch.object(eng, "input_is_empty", return_value=True), \
+                mock.patch.object(eng, "send_text", side_effect=lambda *a, **k: (order.append("send"), True)[1]), \
+                mock.patch.object(eng, "_send_button", return_value=None), \
+                mock.patch.object(eng, "verify_in_db", side_effect=lambda *a, **k: (order.append("verify_db"), True)[1]):
+            res = eng.send_to("测试群", "你好", username="grp@chatroom")
+        self.assertTrue(res["ok"])
+        # 必须在数据库回读等待之前就把微信退回托盘/原窗口！
+        self.assertEqual(order, ["ensure", "open", "send", "restore", "verify_db"])
+
+        # 异常路径也必须执行 restore_window_state
+        order.clear()
+        with mock.patch.object(sender_mod, "capture_window_state", return_value={"prev_fg": 999, "was_iconic": True, "was_visible": True}), \
+                mock.patch.object(sender_mod, "restore_window_state", side_effect=lambda *a, **k: order.append("restore")), \
+                mock.patch.object(eng, "ensure_alive", side_effect=RuntimeError("boom")):
+            res_err = eng.send_to("测试群", "你好", username="grp@chatroom")
+        self.assertFalse(res_err["ok"])
+        self.assertEqual(order, ["restore"])
+
+
 if __name__ == "__main__":
     unittest.main()

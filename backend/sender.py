@@ -287,16 +287,26 @@ def find_wechat_windows(
             l, t, r, b = _rect(hwnd)
             w, h = r - l, b - t
             is_iconic = False
+            is_hidden = False
             try:
                 is_iconic = bool(win32gui.IsIconic(hwnd))
             except Exception:
                 is_iconic = False
+            try:
+                if hasattr(win32gui, "IsWindowVisible"):
+                    is_hidden = not bool(win32gui.IsWindowVisible(hwnd))
+            except Exception:
+                is_hidden = False
 
-            if (w < 300 or h < 300) and restore and is_iconic:
-                # 最小化 → 先恢复，再重新量尺寸
+            if (w < 300 or h < 300) and restore and (is_iconic or is_hidden):
+                # 最小化或藏入托盘（SW_HIDE）→ 先恢复，再重新量尺寸
                 try:
                     with _resolve_lock(lock):
-                        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                        if win32con is not None:
+                            if is_hidden and hasattr(win32con, "SW_SHOW"):
+                                win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+                            if hasattr(win32con, "SW_RESTORE"):
+                                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
                     time.sleep(0.35)
                 except Exception:
                     pass
@@ -306,11 +316,16 @@ def find_wechat_windows(
                     is_iconic = bool(win32gui.IsIconic(hwnd))
                 except Exception:
                     is_iconic = False
+                try:
+                    if hasattr(win32gui, "IsWindowVisible"):
+                        is_hidden = not bool(win32gui.IsWindowVisible(hwnd))
+                except Exception:
+                    is_hidden = False
 
             # 门槛不能定太高：窗口被拖小是常态（实测见过 296x388），
-            # 只要是个能用的窗口就收进来（或后台绑定允许保留最小化窗口）。
+            # 只要是个能用的窗口就收进来（或后台绑定允许保留最小化/托盘隐藏窗口）。
             if w < MIN_WINDOW_SIDE or h < MIN_WINDOW_SIDE:
-                if not (include_iconic and not restore and is_iconic):
+                if not (include_iconic and not restore and (is_iconic or is_hidden)):
                     return True
 
             pid = _get_window_pid(hwnd)
@@ -322,6 +337,8 @@ def find_wechat_windows(
                 "rect": (l, t, r, b),
                 "area": int(max(0, w) * max(0, h)),
                 "client_type": ctype,
+                "is_iconic": is_iconic,
+                "is_hidden": is_hidden,
             })
         except Exception:
             pass
@@ -429,11 +446,16 @@ def ensure_window_visible(
             was_iconic = bool(win32gui.IsIconic(hwnd)) if hasattr(win32gui, "IsIconic") else False
             was_visible = bool(win32gui.IsWindowVisible(hwnd)) if hasattr(win32gui, "IsWindowVisible") else True
             need_wait = bool(was_iconic or not was_visible)
-            if was_iconic and win32con is not None:
-                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            if (was_iconic or not was_visible) and win32con is not None:
+                if not was_visible and hasattr(win32con, "SW_SHOW"):
+                    win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+                if hasattr(win32con, "SW_RESTORE"):
+                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
             if (not fast_if_visible or need_wait) and win32con is not None:
-                win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-                win32gui.ShowWindow(hwnd, win32con.SW_SHOWNORMAL)
+                if hasattr(win32con, "SW_SHOW"):
+                    win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+                if hasattr(win32con, "SW_SHOWNORMAL"):
+                    win32gui.ShowWindow(hwnd, win32con.SW_SHOWNORMAL)
             fg = 0
             if hasattr(win32gui, "GetForegroundWindow"):
                 try:
@@ -442,12 +464,85 @@ def ensure_window_visible(
                     fg = 0
             if not fast_if_visible or need_wait or fg != hwnd:
                 _attach_and_foreground(hwnd)
+            if need_wait and hasattr(win32gui, "UpdateWindow"):
+                try:
+                    win32gui.UpdateWindow(hwnd)
+                except Exception:
+                    pass
             visible = bool(win32gui.IsWindowVisible(hwnd)) if hasattr(win32gui, "IsWindowVisible") else True
     except Exception:
         return False
     if need_wait:
         time.sleep(0.8)
     return visible
+
+
+def capture_window_state(hwnd: int) -> Dict[str, Any]:
+    """记录操作前微信窗口的可见/最小化状态以及用户当前的前台窗口句柄。"""
+    state: Dict[str, Any] = {
+        "prev_fg": 0,
+        "was_iconic": False,
+        "was_visible": True,
+    }
+    if win32gui is None:
+        return state
+    try:
+        if hasattr(win32gui, "GetForegroundWindow"):
+            fg = int(win32gui.GetForegroundWindow() or 0)
+            if fg and fg != int(hwnd or 0):
+                state["prev_fg"] = fg
+    except Exception:
+        pass
+    if hwnd:
+        try:
+            if hasattr(win32gui, "IsIconic"):
+                state["was_iconic"] = bool(win32gui.IsIconic(hwnd))
+        except Exception:
+            pass
+        try:
+            if hasattr(win32gui, "IsWindowVisible"):
+                state["was_visible"] = bool(win32gui.IsWindowVisible(hwnd))
+        except Exception:
+            pass
+    return state
+
+
+def restore_window_state(
+    hwnd: int,
+    state: Optional[Dict[str, Any]],
+    lock: Any = None,
+) -> None:
+    """在原子临界区内把微信退回操作前状态，并尽量恢复用户原前台窗口。"""
+    if not state or win32gui is None or not hwnd:
+        return
+    try:
+        with _resolve_lock(lock):
+            if hasattr(win32gui, "IsWindow") and not win32gui.IsWindow(hwnd):
+                return
+            if not state.get("was_visible", True):
+                if win32con is not None and hasattr(win32con, "SW_HIDE"):
+                    win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
+            elif state.get("was_iconic", False):
+                if win32con is not None and hasattr(win32con, "SW_MINIMIZE"):
+                    win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+            elif state.get("prev_fg") and win32con is not None and hasattr(win32gui, "SetWindowPos") and hasattr(win32con, "HWND_BOTTOM"):
+                try:
+                    win32gui.SetWindowPos(
+                        hwnd,
+                        win32con.HWND_BOTTOM,
+                        0, 0, 0, 0,
+                        getattr(win32con, "SWP_NOMOVE", 2)
+                        | getattr(win32con, "SWP_NOSIZE", 1)
+                        | getattr(win32con, "SWP_NOACTIVATE", 16),
+                    )
+                except Exception:
+                    pass
+            prev_fg = int(state.get("prev_fg") or 0)
+            if prev_fg and prev_fg != int(hwnd):
+                if not hasattr(win32gui, "IsWindow") or win32gui.IsWindow(prev_fg):
+                    _attach_and_foreground(prev_fg)
+    except Exception:
+        pass
 
 
 # 已实测能正常热激活 gate 并物化出 mmui 控件树的微信版本。
@@ -963,6 +1058,7 @@ class SendEngine:
         should_stop=None,
         interaction_lock: Any = None,
         db: Any = None,
+        silent_send: bool = True,
     ):
         # 兼容极少数把 should_stop 当作第 2 个位置参数的旧调用
         if callable(account) and should_stop is None:
@@ -975,11 +1071,12 @@ class SendEngine:
         self.db_dir = db_dir
         self.db = db
         self.interaction_lock = interaction_lock if interaction_lock is not None else INTERACTION_LOCK
+        self.silent_send = bool(silent_send)
 
         resolved_hwnd = hwnd
         if not resolved_hwnd and self.account:
             try:
-                bindings = bind_wechat_instances(db_dir=self.db_dir)
+                bindings = bind_wechat_instances(db_dir=self.db_dir, restore=False)
                 for item in bindings:
                     if item.get("bound") and item.get("account") == self.account and item.get("hwnd"):
                         resolved_hwnd = int(item["hwnd"])
@@ -989,7 +1086,8 @@ class SendEngine:
             if not resolved_hwnd:
                 raise RuntimeError("未找到账号 %s 对应的微信主窗口，请确认该微信已登录" % self.account)
         if not resolved_hwnd:
-            resolved_hwnd = find_wechat_window()
+            wins = find_wechat_windows(restore=False, include_iconic=True)
+            resolved_hwnd = wins[0]["hwnd"] if wins else find_wechat_window()
         self.hwnd = resolved_hwnd
         if not self.hwnd:
             raise RuntimeError("未找到微信主窗口，请先启动并登录微信")
@@ -1010,7 +1108,12 @@ class SendEngine:
         # 取消回调：一次发送最长可能几十秒，不能只在「两条之间」判停止，
         # 必须能在发送过程内部被叫停（否则点了停止还会继续发下一条）。
         self.should_stop = should_stop or (lambda: False)
-        self._ensure_uia()
+        init_state = capture_window_state(self.hwnd) if self.silent_send else None
+        try:
+            self._ensure_uia()
+        finally:
+            if init_state is not None:
+                restore_window_state(self.hwnd, init_state, lock=self._lock())
 
     def cancelled(self) -> bool:
         try:
@@ -2474,14 +2577,19 @@ class SendEngine:
                 media_kind: Optional[str] = None,
                 media_first: bool = True,
                 verify_timeout: float = 8.0,
-                clear_before: bool = True) -> Dict[str, Any]:
+                clear_before: bool = True,
+                silent: Optional[bool] = None) -> Dict[str, Any]:
         """打开会话 -> 校验目标 -> 发送（可选先/后发素材）-> 回读校验 -> 截图。
 
         判定成功的条件：打开成功 + 已触发发送 + (输入框已清空 或 回读命中)
         UI 交互阶段（前台、打开会话、清输入框、剪贴板与发送触发）全程持锁保证原子性；
-        触发完成后立即释放交互锁，再执行超时轮询、数据库回读校验与后台截图。
+        触发完成后立即释放交互锁（静默模式下同时把微信退回原最小化/托盘/后台并切回原前台窗口），
+        再执行超时轮询与数据库回读校验。
         """
         res: Dict[str, Any] = {"target": display or target, "ok": False}
+        use_silent = getattr(self, "silent_send", False) if silent is None else bool(silent)
+        win_state = capture_window_state(self.hwnd) if use_silent else None
+        restored_win = False
         try:
             # 取消检查要放在最前面：一条发送最长可能几十秒，
             # 点了停止之后绝不能还继续往下发。
@@ -2607,6 +2715,15 @@ class SendEngine:
             res["cleared"] = cleared
             res["btn_gone"] = btn_gone
 
+            shot_taken = False
+            if shot_path and (cleared or not verify):
+                res["shot"] = shot_path if capture_window(self.hwnd, shot_path) else None
+                shot_taken = True
+
+            if use_silent and win_state is not None and not restored_win:
+                restore_window_state(self.hwnd, win_state, lock=self._lock())
+                restored_win = True
+
             verified = False
             # 回读校验也要能被取消叫停（它最长等 verify_timeout）
             if verify and username and not self.cancelled() and (text or "").strip():
@@ -2622,8 +2739,12 @@ class SendEngine:
                     timeout=float(verify_timeout))
             res["media_verified"] = media_verified
 
-            if shot_path:
+            if shot_path and not shot_taken:
+                if use_silent and restored_win:
+                    ensure_window_visible(self.hwnd, lock=self._lock(), fast_if_visible=True)
                 res["shot"] = shot_path if capture_window(self.hwnd, shot_path) else None
+                if use_silent and win_state is not None:
+                    restore_window_state(self.hwnd, win_state, lock=self._lock())
 
             # 输入框已清空 = 微信把内容发走了（文字/图片/文件都适用）
             if cleared or verified or media_verified:
@@ -2636,6 +2757,9 @@ class SendEngine:
         except Exception as exc:
             res["error"] = str(exc)
             return res
+        finally:
+            if use_silent and win_state is not None and not restored_win:
+                restore_window_state(self.hwnd, win_state, lock=self._lock())
 
 
 def get_live_session_snapshot(hwnd: Optional[int] = None, lock: Any = None) -> Dict[str, Any]:

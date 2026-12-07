@@ -1307,7 +1307,8 @@ def _run_plan(plan: dict, account: Optional[str] = None,
             engine = SendEngine(
                 account=account,
                 interaction_lock=INTERACTION_LOCK,
-                should_stop=lambda: not st["running"])
+                should_stop=lambda: not st["running"],
+                silent_send=bool(schedule_config().get("silent_send", True)))
         wx_ver = (
             (sender.detect_wechat_version() or "未知")
             if type(engine).__name__ == "SendEngine" else "stub"
