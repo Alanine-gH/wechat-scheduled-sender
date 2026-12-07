@@ -27,6 +27,8 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import wxdir
 
+_MISSING_DISPLAY_NAME_REASON = "缺少可用显示名（仅原始ID或为空）"
+
 # 好友查询：微信「通讯录」里的真实好友 = local_type=1，排除群/公众号/企微/自己。
 #
 # 实测依据（务必保留这段说明，避免后人再踩坑）：
@@ -1007,15 +1009,10 @@ def get_contacts(
             or (not dup and has_dn and disp in live_names)
         )
         in_sess = bool(in_db_sess or in_live_sess)
-        findable = bool(has_dn and in_sess)
-        if findable:
-            reason = ""
-        elif not has_dn:
-            reason = "缺少可用显示名（仅原始ID或为空）"
-        elif not session_available and session_error:
-            reason = "不在当前会话列表中（session.db 不可用：%s）" % session_error
-        else:
-            reason = "不在当前微信会话列表中（请先在微信里打开一次该聊天或置顶）"
+        # v2.3.0 起发送改为走微信原生搜索：只要有可用显示名即可被搜到并打开，
+        # 不再受「是否在近期会话列表 session.db 中」限制。
+        findable = bool(has_dn)
+        reason = "" if findable else _MISSING_DISPLAY_NAME_REASON
 
         item["has_display_name"] = has_dn
         item["in_session"] = in_sess
@@ -1054,7 +1051,6 @@ def validate_contacts(
       - ``MISSING_DISPLAY_NAME``
       - ``NOT_IN_CONTACT_DB``
       - ``DUPLICATE_NAME_NO_USERNAME``
-      - ``NOT_IN_SESSION_LIST``
     """
     if targets is not None and not isinstance(targets, (list, tuple)):
         if isinstance(targets, dict):
@@ -1229,19 +1225,11 @@ def validate_contacts(
                 continue
             matched = matches[0]
 
-        # 4) 数据库记录显示名校验
+        # 4) 数据库记录显示名校验（原生搜索可定位任意有显示名的联系人/群聊）
         if not matched.get("has_display_name"):
             _reject(
                 label, matched.get("username") or raw_username, "MISSING_DISPLAY_NAME",
-                matched.get("findable_reason") or "联系人缺少可用显示名",
-            )
-            continue
-
-        # 5) 会话列表可定位校验
-        if not matched.get("in_session"):
-            _reject(
-                label, matched.get("username") or raw_username, "NOT_IN_SESSION_LIST",
-                matched.get("findable_reason") or "不在当前微信会话列表中",
+                matched.get("findable_reason") or _MISSING_DISPLAY_NAME_REASON,
             )
             continue
 

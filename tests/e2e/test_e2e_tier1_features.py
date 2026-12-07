@@ -233,7 +233,7 @@ class TestTier1F2Findability(unittest.TestCase):
             self.assertTrue(by_u["ok_grp@chatroom"]["in_session"])
             self.assertTrue(by_u["ok_grp@chatroom"]["has_display_name"])
 
-            self.assertFalse(by_u["hidden_grp@chatroom"]["findable"])
+            self.assertTrue(by_u["hidden_grp@chatroom"]["findable"])
             self.assertFalse(by_u["hidden_grp@chatroom"]["in_session"])
             self.assertFalse(by_u["noname@chatroom"]["findable"])
             self.assertFalse(by_u["noname@chatroom"]["has_display_name"])
@@ -262,12 +262,12 @@ class TestTier1F2Findability(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertFalse(res["ok"])
-            self.assertEqual(len(res["valid"]), 1)
-            self.assertEqual(res["valid"][0]["username"], "ok_grp@chatroom")
+            self.assertEqual(len(res["valid"]), 2)
+            self.assertEqual({v["username"] for v in res["valid"]}, {"ok_grp@chatroom", "hidden_grp@chatroom"})
             codes = {inv.get("code") for inv in res["invalid"]}
             self.assertIn("MISSING_DISPLAY_NAME", codes)
             self.assertIn("NOT_IN_CONTACT_DB", codes)
-            self.assertIn("NOT_IN_SESSION_LIST", codes)
+            self.assertNotIn("NOT_IN_SESSION_LIST", codes)
             self.assertIn("DUPLICATE_NAME_NO_USERNAME", codes)
             self.assertTrue("WRONG_ACCOUNT" in codes or "NOT_IN_CONTACT_DB" in codes)
 
@@ -278,7 +278,7 @@ class TestTier1F2Findability(unittest.TestCase):
             # Default /api/plan rejects invalid targets with 400
             code, bad_plan = srv.post_json(
                 "/api/plan",
-                {"account": acc_a, "targets": ["可查群", "隐藏会话群"]},
+                {"account": acc_a, "targets": ["可查群", "noname@chatroom"]},
             )
             self.assertEqual(code, 400)
             self.assertFalse(bad_plan.get("ok"))
@@ -289,7 +289,7 @@ class TestTier1F2Findability(unittest.TestCase):
                 "/api/plan",
                 {
                     "account": acc_a,
-                    "targets": ["可查群", "隐藏会话群"],
+                    "targets": ["可查群", "noname@chatroom"],
                     "filter_invalid": True,
                     "interval_min": 1,
                     "interval_max": 1,
@@ -308,8 +308,8 @@ class TestTier1F2Findability(unittest.TestCase):
                         "index": 1,
                         "pairs": [
                             {
-                                "target": "隐藏会话群",
-                                "username": "hidden_grp@chatroom",
+                                "target": "noname@chatroom",
+                                "username": "noname@chatroom",
                                 "text": "不应发送",
                                 "delay_seconds": 0.0,
                             }
@@ -365,8 +365,9 @@ class TestTier1F2Findability(unittest.TestCase):
                 after = get_msel_items(page)
                 checked_keys = {it["key"] for it in after if it["checked"]}
                 self.assertIn("group::ok_grp@chatroom", checked_keys)
-                self.assertNotIn("group::hidden_grp@chatroom", checked_keys)
+                self.assertIn("group::hidden_grp@chatroom", checked_keys)
                 self.assertNotIn("group::noname@chatroom", checked_keys)
+                self.assertNotIn("friend::wxid_raw_f", checked_keys)
                 assert_clean_page(page)
             finally:
                 page.close()

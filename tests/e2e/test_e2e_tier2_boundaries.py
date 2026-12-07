@@ -218,7 +218,7 @@ class TestTier2F2Boundaries(unittest.TestCase):
         accs = self._fixtures()
         with SimServerHandle(accs) as srv:
             acc_a = accs[0]["account"]
-            # With check_live=False, both hidden sessions are invalid
+            # With native search, hidden sessions with valid display names are valid regardless of check_live
             c1, r1 = srv.post_json(
                 "/api/contacts/validate",
                 {
@@ -231,11 +231,10 @@ class TestTier2F2Boundaries(unittest.TestCase):
                 },
             )
             self.assertEqual(c1, 200)
-            self.assertFalse(r1["ok"])
-            self.assertEqual(len(r1["invalid"]), 2)
-            self.assertTrue(all(x["code"] == "NOT_IN_SESSION_LIST" for x in r1["invalid"]))
+            self.assertTrue(r1["ok"])
+            self.assertEqual(len(r1["invalid"]), 0)
+            self.assertEqual([v["username"] for v in r1["valid"]], ["hidden_no_uia@chatroom", "hidden_in_uia@chatroom"])
 
-            # With check_live=True, hidden_in_uia@chatroom is rescued by live UIA #session_list
             c2, r2 = srv.post_json(
                 "/api/contacts/validate",
                 {
@@ -248,8 +247,9 @@ class TestTier2F2Boundaries(unittest.TestCase):
                 },
             )
             self.assertEqual(c2, 200)
-            self.assertEqual([v["username"] for v in r2["valid"]], ["hidden_in_uia@chatroom"])
-            self.assertEqual([inv["username"] for inv in r2["invalid"]], ["hidden_no_uia@chatroom"])
+            self.assertTrue(r2["ok"])
+            self.assertEqual([v["username"] for v in r2["valid"]], ["hidden_no_uia@chatroom", "hidden_in_uia@chatroom"])
+            self.assertEqual(len(r2["invalid"]), 0)
 
     def test_f2_b03_wrong_account_target_blocked(self) -> None:
         accs = self._fixtures()
@@ -280,14 +280,14 @@ class TestTier2F2Boundaries(unittest.TestCase):
             acc_a = accs[0]["account"]
             c_fail, r_fail = srv.post_json(
                 "/api/plan",
-                {"account": acc_a, "targets": ["有效群", "彻底隐藏群"], "filter_invalid": False},
+                {"account": acc_a, "targets": ["有效群", "raw_g@chatroom"], "filter_invalid": False},
             )
             self.assertEqual(c_fail, 400)
             self.assertFalse(r_fail.get("ok"))
 
             c_ok, r_ok = srv.post_json(
                 "/api/plan",
-                {"account": acc_a, "targets": ["有效群", "彻底隐藏群"], "filter_invalid": True},
+                {"account": acc_a, "targets": ["有效群", "raw_g@chatroom"], "filter_invalid": True},
             )
             self.assertEqual(c_ok, 200)
             self.assertTrue(r_ok.get("ok"))
@@ -300,7 +300,7 @@ class TestTier2F2Boundaries(unittest.TestCase):
             acc_a = accs[0]["account"]
             code, res = srv.post_json(
                 "/api/plan",
-                {"account": acc_a, "targets": ["彻底隐藏群", "不存在的目标"], "filter_invalid": True},
+                {"account": acc_a, "targets": ["raw_g@chatroom", "不存在的目标"], "filter_invalid": True},
             )
             self.assertEqual(code, 400)
             self.assertFalse(res.get("ok"))

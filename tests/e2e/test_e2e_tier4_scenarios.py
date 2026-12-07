@@ -48,7 +48,7 @@ class TestTier4Scenarios(unittest.TestCase):
             groups=[
                 {"username": "s1_g1@chatroom", "nick_name": "S1群甲", "member_count": 10},
                 {"username": "s1_g2@chatroom", "nick_name": "S1群乙", "member_count": 8},
-                {"username": "s1_hidden@chatroom", "nick_name": "S1隐藏群", "member_count": 4},
+                {"username": "s1_hidden@chatroom", "nick_name": "", "member_count": 4},
             ],
             friends=[
                 {"username": "wxid_s1_f1", "nick_name": "S1好友甲"},

@@ -22,6 +22,7 @@
   const FRIEND_PAGE_SIZE = 200;
   const MAX_CHIPS = 80;
   const DRAG_THRESHOLD_PX = 4;
+  const DEFAULT_UNFINDABLE_REASON = '缺少可用显示名（仅原始ID或为空）';
 
   function escapeHtml(s) {
     return (s == null ? '' : String(s)).replace(/[&<>"']/g, function (c) {
@@ -175,8 +176,8 @@
           key: k,
           target: x.name || x.username || '',
           username: x.username || '',
-          reason: x.findable_reason || '不在当前微信会话列表中或缺少可用显示名',
-          code: x.has_display_name === false ? 'MISSING_DISPLAY_NAME' : 'NOT_IN_SESSION_LIST'
+          reason: x.findable_reason || DEFAULT_UNFINDABLE_REASON,
+          code: x.has_display_name === false ? 'MISSING_DISPLAY_NAME' : 'UNFINDABLE'
         });
       } else {
         validTargets.push({
@@ -263,7 +264,7 @@
     const disAttr = findable ? '' : 'disabled';
     const cls = 'msel-item' + (findable ? '' : ' disabled');
     const reason = !findable
-      ? (x.findable_reason || '不在当前微信会话列表中或缺少可用显示名')
+      ? (x.findable_reason || DEFAULT_UNFINDABLE_REASON)
       : (x.duplicate_name ? ('重名联系人（wxid: ' + (x.username || '') + '），将按 wxid 精确发送') : '');
     const titleAttr = reason ? ' title="' + escapeHtml(reason) + '"' : '';
     const tag = kind === 'group'
@@ -510,60 +511,36 @@
       return removed;
     }
 
+    function applySelectAll(pool, emptyMsg, unitLabel, skippedUnitLabel) {
+      const res = selectAllFindable(pool, selected);
+      renderList();
+      renderChips();
+      clearWarn();
+      notifySelectionChange();
+      if (res.added === 0) {
+        toastFn(emptyMsg);
+      } else if (res.skipped > 0) {
+        toastFn('已全选 ' + res.added + ' 个' + unitLabel + '（跳过 ' + res.skipped + ' 个' + skippedUnitLabel + '）');
+      } else {
+        toastFn('已全选 ' + res.added + ' 个' + unitLabel);
+      }
+      return res;
+    }
+
     function selectAll() {
       const filtered = getFiltered();
       const pool = kindFilter === 'group'
         ? filtered.groups
         : (kindFilter === 'friend' ? filtered.friends : filtered.groups.concat(filtered.friends));
-      const res = selectAllFindable(pool, selected);
-      renderList();
-      renderChips();
-      clearWarn();
-      notifySelectionChange();
-      if (res.added === 0) {
-        toastFn('没有可定位的联系人可选');
-      } else if (res.skipped > 0) {
-        toastFn('已全选 ' + res.added + ' 个可定位目标（跳过 ' + res.skipped + ' 个不可定位联系人）');
-      } else {
-        toastFn('已全选 ' + res.added + ' 个可定位目标');
-      }
-      return res;
+      return applySelectAll(pool, '没有可定位的联系人可选', '可定位目标', '不可定位联系人');
     }
 
     function selectAllGroups() {
-      const filtered = getFiltered();
-      const pool = filtered.groups;
-      const res = selectAllFindable(pool, selected);
-      renderList();
-      renderChips();
-      clearWarn();
-      notifySelectionChange();
-      if (res.added === 0) {
-        toastFn('没有可定位的群聊可选');
-      } else if (res.skipped > 0) {
-        toastFn('已全选 ' + res.added + ' 个可定位群聊（跳过 ' + res.skipped + ' 个不可定位群聊）');
-      } else {
-        toastFn('已全选 ' + res.added + ' 个可定位群聊');
-      }
-      return res;
+      return applySelectAll(getFiltered().groups, '没有可定位的群聊可选', '可定位群聊', '不可定位群聊');
     }
 
     function selectAllFriends() {
-      const filtered = getFiltered();
-      const pool = filtered.friends;
-      const res = selectAllFindable(pool, selected);
-      renderList();
-      renderChips();
-      clearWarn();
-      notifySelectionChange();
-      if (res.added === 0) {
-        toastFn('没有可定位的私聊（好友）可选');
-      } else if (res.skipped > 0) {
-        toastFn('已全选 ' + res.added + ' 个可定位私聊（跳过 ' + res.skipped + ' 个不可定位好友）');
-      } else {
-        toastFn('已全选 ' + res.added + ' 个可定位私聊（好友）');
-      }
-      return res;
+      return applySelectAll(getFiltered().friends, '没有可定位的私聊（好友）可选', '可定位私聊（好友）', '不可定位好友');
     }
 
     function clearAll() {

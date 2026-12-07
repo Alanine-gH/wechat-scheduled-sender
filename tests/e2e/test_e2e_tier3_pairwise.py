@@ -42,7 +42,7 @@ class TestTier3Pairwise(unittest.TestCase):
             "A",
             groups=[
                 {"username": "ok1@chatroom", "nick_name": "正常群1", "member_count": 5},
-                {"username": "bad_hidden@chatroom", "nick_name": "隐藏群", "member_count": 4},
+                {"username": "bad_hidden@chatroom", "nick_name": "", "member_count": 4},
                 {"username": "ok2@chatroom", "nick_name": "正常群2", "member_count": 6},
             ],
             friends=[{"username": "wxid_okf", "nick_name": "正常好友"}],
@@ -231,7 +231,7 @@ class TestTier3Pairwise(unittest.TestCase):
             "A",
             groups=[
                 {"username": "good@chatroom", "nick_name": "好群", "member_count": 5},
-                {"username": "bad@chatroom", "nick_name": "坏群", "member_count": 4},
+                {"username": "bad@chatroom", "nick_name": "", "member_count": 4},
             ],
             friends=[],
             sessions=[
@@ -243,7 +243,7 @@ class TestTier3Pairwise(unittest.TestCase):
         with SimServerHandle([acc]) as srv:
             c_p, r_p = srv.post_json(
                 "/api/plan",
-                {"account": acc["account"], "targets": ["好群", "坏群"], "filter_invalid": True},
+                {"account": acc["account"], "targets": ["好群", "bad@chatroom"], "filter_invalid": True},
             )
             self.assertEqual(c_p, 200)
             plan = r_p["plan"]
@@ -263,7 +263,7 @@ class TestTier3Pairwise(unittest.TestCase):
             "B",
             hwnd=0x20020,
             pid=52002,
-            groups=[{"username": "bad_b@chatroom", "nick_name": "B隐藏群", "member_count": 3}],
+            groups=[{"username": "bad_b@chatroom", "nick_name": "", "member_count": 3}],
             friends=[],
             sessions=[{"username": "bad_b@chatroom", "is_hidden": 1}],
             uia_sessions=[],
@@ -279,7 +279,7 @@ class TestTier3Pairwise(unittest.TestCase):
                         },
                         {
                             "account": acc_b["account"],
-                            "plan": {"assignments": [{"index": 1, "pairs": [{"target": "B隐藏群", "username": "bad_b@chatroom", "text": "B", "delay_seconds": 0.0}]}]},
+                            "plan": {"assignments": [{"index": 1, "pairs": [{"target": "bad_b@chatroom", "username": "bad_b@chatroom", "text": "B", "delay_seconds": 0.0}]}]},
                         },
                     ]
                 },
@@ -291,12 +291,12 @@ class TestTier3Pairwise(unittest.TestCase):
             self.assertTrue(
                 any(
                     item.get("username") == "bad_b@chatroom"
-                    or item.get("target") == "B隐藏群"
-                    or item.get("code") == "NOT_IN_SESSION_LIST"
+                    or item.get("target") == "bad_b@chatroom"
+                    or item.get("code") == "MISSING_DISPLAY_NAME"
                     for item in invalid
                     if isinstance(item, dict)
                 ),
-                f"Expected invalid entry referencing bad_b@chatroom / B隐藏群 / NOT_IN_SESSION_LIST, got: {res}",
+                f"Expected invalid entry referencing bad_b@chatroom / MISSING_DISPLAY_NAME, got: {res}",
             )
             self.assertEqual(srv.read_account_messages(acc_a["account"], "grp_A_1@chatroom"), [])
 

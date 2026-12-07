@@ -228,13 +228,16 @@ class TestContactFindabilityAndValidation(unittest.TestCase):
         self.assertEqual(grp["remark"], "")
         self.assertEqual(grp["member_count"], 2)
 
-        # is_hidden=1 与未在 session.db 中的联系人
+        # is_hidden=1 与未在 session.db 中的联系人：虽不在会话列表（in_session=False），
+        # 但有可用显示名，v2.3.0+ 走微信原生搜索仍可定位（findable=True）
         self.assertFalse(by_u["wxid_hidden"]["in_session"])
-        self.assertFalse(by_u["wxid_hidden"]["findable"])
-        self.assertIn("会话列表", by_u["wxid_hidden"]["findable_reason"])
+        self.assertTrue(by_u["wxid_hidden"]["findable"])
+        self.assertEqual(by_u["wxid_hidden"]["findable_reason"], "")
 
-        self.assertFalse(by_u["wxid_nosess"]["findable"])
-        self.assertFalse(by_u["1004@chatroom"]["findable"])
+        self.assertFalse(by_u["wxid_nosess"]["in_session"])
+        self.assertTrue(by_u["wxid_nosess"]["findable"])
+        self.assertFalse(by_u["1004@chatroom"]["in_session"])
+        self.assertTrue(by_u["1004@chatroom"]["findable"])
 
         # 无显示名或原始 ID 显示名
         self.assertFalse(by_u["wxid_noname"]["has_display_name"])
@@ -260,13 +263,13 @@ class TestContactFindabilityAndValidation(unittest.TestCase):
         self.assertNotIn("wxid_nonfriend", by_u)
 
     def test_get_contacts_session_db_missing_or_error_graceful(self):
-        # 1) session.db 缺失
+        # 1) session.db 缺失：不影响有显示名的联系人通过原生搜索定位
         no_sess_db = FakeWeChatDB(self.db_dir, self.acc_a, omit_session_db=True)
         with mock.patch.object(contacts_mod, "get_db", return_value=no_sess_db):
             res = contacts_mod.get_contacts(self.acc_a)
             self.assertFalse(res["session_available"])
-            self.assertEqual(res["findable_friend_count"], 0)
-            self.assertEqual(res["findable_group_count"], 0)
+            self.assertGreater(res["findable_friend_count"], 0)
+            self.assertGreater(res["findable_group_count"], 0)
 
         # 2) get_sessions 抛异常（例如无密钥或库损坏）
         err_db = FakeWeChatDB(self.db_dir, self.acc_a)
@@ -275,7 +278,7 @@ class TestContactFindabilityAndValidation(unittest.TestCase):
                 res = contacts_mod.get_contacts(self.acc_a)
                 self.assertFalse(res["session_available"])
                 self.assertIn("数据库无可用密钥", res["session_error"])
-                self.assertEqual(res["findable_friend_count"], 0)
+                self.assertGreater(res["findable_friend_count"], 0)
 
     def test_get_contacts_live_uia_snapshot_fallback(self):
         # wxid_nosess 不在 session.db，但出现在实时 UIA 会话列表中
@@ -297,21 +300,22 @@ class TestContactFindabilityAndValidation(unittest.TestCase):
             self.assertTrue(grp["findable"])
 
     def test_validate_contacts_all_five_error_codes_and_valid_cases(self):
-        # 1) 有效目标（字符串 + 携带 username 的重名目标 + 群）
+        # 1) 有效目标（字符串 + 携带 username 的重名目标 + 群 + 不在会话列表但有显示名的隐藏好友）
         ok_res = contacts_mod.validate_contacts(
             self.acc_a,
             [
                 "李四备注",
                 {"name": "张三", "username": "wxid_dup2"},
                 {"name": "产品讨论群", "username": "1001@chatroom", "kind": "group"},
+                "隐藏好友",
             ],
         )
         self.assertTrue(ok_res["ok"])
-        self.assertEqual(len(ok_res["valid"]), 3)
+        self.assertEqual(len(ok_res["valid"]), 4)
         self.assertEqual(ok_res["valid"][1]["username"], "wxid_dup2")
         self.assertEqual(ok_res["invalid"], [])
 
-        # 2) 混合 5 种错误码
+        # 2) 混合 4 类无效错误码（原生搜索后不再因不在会话列表拒发）
         bad_res = contacts_mod.validate_contacts(
             self.acc_a,
             [
@@ -322,7 +326,6 @@ class TestContactFindabilityAndValidation(unittest.TestCase):
                 {"name": "未命名联系人", "username": "wxid_noname"},
                 "不存在的好友",
                 {"name": "已删好友", "username": "wxid_deleted"},
-                "隐藏好友",
                 "张三",  # 重名未携带 username
                 {"name": "李四备注", "username": "wxid_good1", "account": self.acc_b},
             ],
@@ -336,9 +339,8 @@ class TestContactFindabilityAndValidation(unittest.TestCase):
         self.assertEqual(codes[4], "MISSING_DISPLAY_NAME")
         self.assertEqual(codes[5], "NOT_IN_CONTACT_DB")
         self.assertEqual(codes[6], "NOT_IN_CONTACT_DB")
-        self.assertEqual(codes[7], "NOT_IN_SESSION_LIST")
-        self.assertEqual(codes[8], "DUPLICATE_NAME_NO_USERNAME")
-        self.assertEqual(codes[9], "WRONG_ACCOUNT")
+        self.assertEqual(codes[7], "DUPLICATE_NAME_NO_USERNAME")
+        self.assertEqual(codes[8], "WRONG_ACCOUNT")
 
         # 3) 选择非当前登录账号 -> WRONG_ACCOUNT
         wrong_acc = contacts_mod.validate_contacts(self.acc_b, [{"name": "账号B好友", "username": "wxid_b1"}])

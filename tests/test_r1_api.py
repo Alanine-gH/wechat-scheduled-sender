@@ -140,7 +140,8 @@ class TestR1ApiEndpoints(unittest.TestCase):
         self.assertEqual(st, 200)
         by_u = {x["username"]: x for x in d["groups"] + d["friends"]}
         self.assertTrue(by_u["wxid_ok1"]["findable"])
-        self.assertFalse(by_u["wxid_nosess"]["findable"])
+        self.assertTrue(by_u["wxid_nosess"]["findable"])
+        self.assertFalse(by_u["wxid_noname"]["findable"])
         self.assertTrue(by_u["wxid_dup1"]["duplicate_name"])
 
         # check_live=1 透传给 get_live_session_snapshot
@@ -152,6 +153,7 @@ class TestR1ApiEndpoints(unittest.TestCase):
             self.assertEqual(st2, 200)
             by_u2 = {x["username"]: x for x in d2["friends"]}
             self.assertTrue(by_u2["wxid_nosess"]["findable"])
+            self.assertTrue(by_u2["wxid_nosess"]["in_session"])
 
         # POST /api/contacts/validate
         st3, val = self._req("POST", "/api/contacts/validate", {
@@ -159,26 +161,27 @@ class TestR1ApiEndpoints(unittest.TestCase):
             "targets": [
                 {"name": "正常好友一", "username": "wxid_ok1"},
                 {"name": "未在会话", "username": "wxid_nosess"},
+                {"name": "无显示名", "username": "wxid_noname"},
                 "张三",
             ],
         })
         self.assertEqual(st3, 200)
         self.assertFalse(val["ok"])
-        self.assertEqual(len(val["valid"]), 1)
-        self.assertEqual([x["code"] for x in val["invalid"]], ["NOT_IN_SESSION_LIST", "DUPLICATE_NAME_NO_USERNAME"])
+        self.assertEqual(len(val["valid"]), 2)
+        self.assertEqual([x["code"] for x in val["invalid"]], ["MISSING_DISPLAY_NAME", "DUPLICATE_NAME_NO_USERNAME"])
 
     def test_plan_preflight_blocks_filters_and_preserves_duplicate_usernames(self):
-        # 1) 严格模式拦下不可定位目标
+        # 1) 严格模式拦下不可定位目标（缺少可用显示名）
         st, bad = self._req("POST", "/api/plan", {
             "account": self.acc_a,
             "targets": [
                 {"name": "正常好友一", "username": "wxid_ok1"},
-                {"name": "未在会话", "username": "wxid_nosess"},
+                {"name": "无显示名", "username": "wxid_noname"},
             ],
         })
         self.assertEqual(st, 400)
         self.assertFalse(bad["ok"])
-        self.assertEqual(bad["invalid"][0]["code"], "NOT_IN_SESSION_LIST")
+        self.assertEqual(bad["invalid"][0]["code"], "MISSING_DISPLAY_NAME")
 
         # 2) filter_invalid=true 过滤无效目标后生成计划
         st2, ok_filt = self._req("POST", "/api/plan", {
@@ -186,7 +189,7 @@ class TestR1ApiEndpoints(unittest.TestCase):
             "filter_invalid": True,
             "targets": [
                 {"name": "正常好友一", "username": "wxid_ok1"},
-                {"name": "未在会话", "username": "wxid_nosess"},
+                {"name": "无显示名", "username": "wxid_noname"},
             ],
         })
         self.assertEqual(st2, 200)
@@ -198,7 +201,7 @@ class TestR1ApiEndpoints(unittest.TestCase):
         st3, empty_filt = self._req("POST", "/api/plan", {
             "account": self.acc_a,
             "filter_invalid": True,
-            "targets": [{"name": "未在会话", "username": "wxid_nosess"}],
+            "targets": [{"name": "无显示名", "username": "wxid_noname"}],
         })
         self.assertEqual(st3, 400)
         self.assertFalse(empty_filt["ok"])
@@ -226,7 +229,7 @@ class TestR1ApiEndpoints(unittest.TestCase):
                 "index": 1,
                 "pairs": [
                     {"target": "正常好友一", "username": "wxid_ok1", "text": "hi"},
-                    {"target": "未在会话", "username": "wxid_nosess", "text": "hi"},
+                    {"target": "无显示名", "username": "wxid_noname", "text": "hi"},
                 ],
             }],
         }
@@ -235,7 +238,7 @@ class TestR1ApiEndpoints(unittest.TestCase):
             st, r = self._req("POST", "/api/start", {"account": self.acc_a, "plan": bad_plan})
             self.assertEqual(st, 400)
             self.assertFalse(r["ok"])
-            self.assertEqual(r["invalid"][0]["code"], "NOT_IN_SESSION_LIST")
+            self.assertEqual(r["invalid"][0]["code"], "MISSING_DISPLAY_NAME")
 
         # filter_invalid=true 剥离无效条目后再跑
         started_plans = []
@@ -261,7 +264,7 @@ class TestR1ApiEndpoints(unittest.TestCase):
     def test_auto_targets_validation_and_run_events_username_precedence(self):
         st, bad = self._req("POST", "/api/auto/targets", {
             "account": self.acc_a,
-            "targets": [{"name": "未在会话", "username": "wxid_nosess"}],
+            "targets": [{"name": "无显示名", "username": "wxid_noname"}],
         })
         self.assertEqual(st, 400)
         self.assertFalse(bad["ok"])
@@ -272,7 +275,7 @@ class TestR1ApiEndpoints(unittest.TestCase):
             "targets": [
                 {"name": "张三", "username": "wxid_dup1"},
                 {"name": "张三", "username": "wxid_dup2"},
-                {"name": "未在会话", "username": "wxid_nosess"},
+                {"name": "无显示名", "username": "wxid_noname"},
             ],
         })
         self.assertEqual(st2, 200)
@@ -313,7 +316,7 @@ class TestR1ApiEndpoints(unittest.TestCase):
                 "index": 1,
                 "pairs": [
                     {"target": "小王昵称", "text": "hi"},
-                    {"target": "未在会话", "username": "wxid_nosess", "text": "skip"},
+                    {"target": "wxid_noname", "username": "wxid_noname", "text": "skip"},
                 ],
             }],
         }
@@ -435,95 +438,42 @@ class TestR1ApiEndpoints(unittest.TestCase):
                     mock.patch.object(contacts_mod, "list_local_accounts", return_value=accs), \
                     mock.patch.object(server_mod, "find_wechat_window", return_value=99999):
 
-                # 变体 1A：有效项用 remark="张三"+username，无效项用共享 nick_name="共同昵称"（无 username）
-                started_1a = []
-                with mock.patch.object(server_mod, "_run_plan", side_effect=lambda pl, account=None: started_1a.append(pl)):
-                    st, res = self._req("POST", "/api/start", {
-                        "account": acc,
-                        "filter_invalid": True,
-                        "plan": {
-                            "assignments": [{
-                                "index": 1,
-                                "pairs": [
-                                    {"target": "张三", "username": "wxid_share_a", "text": "to_A"},
-                                    {"target": "共同昵称", "text": "to_B"},
-                                ],
-                            }],
-                        },
-                    })
-                    self.assertEqual(st, 200)
-                    self.assertTrue(res["ok"])
-                    self.assertEqual([x["username"] for x in res["filtered_out"]], ["wxid_share_b"])
-                    for _ in range(20):
-                        if started_1a:
-                            break
-                        threading.Event().wait(0.05)
-                    self.assertEqual(len(started_1a), 1)
-                    pairs_1a = started_1a[0]["assignments"][0]["pairs"]
-                    self.assertEqual(len(pairs_1a), 1)
-                    self.assertEqual(pairs_1a[0]["username"], "wxid_share_a")
-                    self.assertEqual(pairs_1a[0]["target"], "张三")
-                    self.assertEqual(pairs_1a[0]["text"], "to_A")
-
-                # 变体 1B：有效项直接用 nick_name="共同昵称"+username，无效项用共享 nick_name="共同昵称"（无 username）
-                started_1b = []
-                with mock.patch.object(server_mod, "_run_plan", side_effect=lambda pl, account=None: started_1b.append(pl)):
-                    st, res = self._req("POST", "/api/start", {
-                        "account": acc,
-                        "filter_invalid": True,
-                        "plan": {
-                            "assignments": [{
-                                "index": 1,
-                                "pairs": [
-                                    {"target": "共同昵称", "username": "wxid_share_a", "text": "to_A"},
-                                    {"target": "共同昵称", "text": "to_B"},
-                                ],
-                            }],
-                        },
-                    })
-                    self.assertEqual(st, 200)
-                    self.assertTrue(res["ok"])
-                    self.assertEqual([x["username"] for x in res["filtered_out"]], ["wxid_share_b"])
-                    for _ in range(20):
-                        if started_1b:
-                            break
-                        threading.Event().wait(0.05)
-                    self.assertEqual(len(started_1b), 1)
-                    pairs_1b = started_1b[0]["assignments"][0]["pairs"]
-                    self.assertEqual(len(pairs_1b), 1)
-                    self.assertEqual(pairs_1b[0]["username"], "wxid_share_a")
-                    self.assertEqual(pairs_1b[0]["target"], "张三")
-                    self.assertEqual(pairs_1b[0]["text"], "to_A")
-
-                # 变体 2：共享 remark/nick_name（wxid_share_d 有效，wxid_share_c remark="共同昵称2" 无效）
-                started_2 = []
-                with mock.patch.object(server_mod, "_run_plan", side_effect=lambda pl, account=None: started_2.append(pl)):
-                    st, res = self._req("POST", "/api/start", {
-                        "account": acc,
-                        "filter_invalid": True,
-                        "plan": {
-                            "assignments": [{
-                                "index": 1,
-                                "pairs": [
-                                    {"target": "李四", "username": "wxid_share_d", "text": "to_D"},
-                                    {"target": "共同昵称2", "text": "to_C"},
-                                ],
-                            }],
-                        },
-                    })
-                    self.assertEqual(st, 200)
-                    self.assertTrue(res["ok"])
-                    self.assertEqual([x["username"] for x in res["filtered_out"]], ["wxid_share_c"])
-                    for _ in range(20):
-                        if started_2:
-                            break
-                        threading.Event().wait(0.05)
-                    self.assertEqual(len(started_2), 1)
-                    pairs_2 = started_2[0]["assignments"][0]["pairs"]
-                    self.assertEqual(len(pairs_2), 1)
-                    self.assertEqual(pairs_2[0]["username"], "wxid_share_d")
-                    self.assertEqual(pairs_2[0]["target"], "李四")
-                    self.assertEqual(pairs_2[0]["text"], "to_D")
+                # 变体 1A/1B/2：即使仅凭 nick_name 或 remark 查找，也必须命中精确联系人，不误发给同名/同昵称兄弟联系人
+                pair_cases = [
+                    (
+                        [{"target": "张三", "username": "wxid_share_a", "text": "to_A"}, {"target": "共同昵称", "text": "to_B"}],
+                        [("wxid_share_a", "张三", "to_A"), ("wxid_share_b", "共同昵称", "to_B")],
+                    ),
+                    (
+                        [{"target": "共同昵称", "username": "wxid_share_a", "text": "to_A"}, {"target": "共同昵称", "text": "to_B"}],
+                        [("wxid_share_a", "张三", "to_A"), ("wxid_share_b", "共同昵称", "to_B")],
+                    ),
+                    (
+                        [{"target": "李四", "username": "wxid_share_d", "text": "to_D"}, {"target": "共同昵称2", "text": "to_C"}],
+                        [("wxid_share_d", "李四", "to_D"), ("wxid_share_c", "共同昵称2", "to_C")],
+                    ),
+                ]
+                for pairs_in, expected_pairs in pair_cases:
+                    started_case = []
+                    with mock.patch.object(server_mod, "_run_plan", side_effect=lambda pl, account=None, _out=started_case: _out.append(pl)):
+                        st, res = self._req("POST", "/api/start", {
+                            "account": acc,
+                            "filter_invalid": True,
+                            "plan": {"assignments": [{"index": 1, "pairs": pairs_in}]},
+                        })
+                        self.assertEqual(st, 200)
+                        self.assertTrue(res["ok"])
+                        self.assertEqual(res["filtered_out"], [])
+                        for _ in range(20):
+                            if started_case:
+                                break
+                            threading.Event().wait(0.05)
+                        self.assertEqual(len(started_case), 1)
+                        got_pairs = started_case[0]["assignments"][0]["pairs"]
+                        self.assertEqual(
+                            [(p["username"], p["target"], p["text"]) for p in got_pairs],
+                            expected_pairs,
+                        )
 
                 # 变体 3：编排模式（events）同样覆盖上述两个场景
                 started_cmp = []
@@ -543,7 +493,7 @@ class TestR1ApiEndpoints(unittest.TestCase):
                     })
                     self.assertEqual(st, 200)
                     self.assertTrue(res["ok"])
-                    self.assertEqual([x["username"] for x in res["filtered_out"]], ["wxid_share_b", "wxid_share_c"])
+                    self.assertEqual(res["filtered_out"], [])
                     for _ in range(20):
                         if started_cmp:
                             break
@@ -552,7 +502,9 @@ class TestR1ApiEndpoints(unittest.TestCase):
                     evs = started_cmp[0]["events"]
                     self.assertEqual([(e["target"], e["username"], e["text"]) for e in evs], [
                         ("张三", "wxid_share_a", "to_A"),
+                        ("共同昵称", "wxid_share_b", "to_B"),
                         ("李四", "wxid_share_d", "to_D"),
+                        ("共同昵称2", "wxid_share_c", "to_C"),
                     ])
 
     def test_r2_schedule_settings_and_plan_integer_seconds_validation(self):
