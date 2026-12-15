@@ -524,6 +524,8 @@ def _send_one(engine, display: str, wxid, text: str, shot_dir: str,
     for attempt in range(attempts):
         if not RT.is_thread_running():
             return "cancel"
+        if attempt == 0:
+            RT.log("INFO", "正在发送 -> %s" % display)
         res = engine.send_to(wxid or display, text, display=display,
                              username=wxid, shot_path=shot_path,
                              media_path=pair.get("media_path") or None,
@@ -1293,6 +1295,7 @@ def _run_plan(plan: dict, account: Optional[str] = None,
     """
     st = RT.bind_thread(account)
     try:
+        RT.log("INFO", "正在连接并准备%s微信窗口…" % (("账号 %s 的" % account) if account else ""))
         if engine is None:
             # 把「是否已请求停止」透给引擎：一次发送最长几十秒，
             # 只在两条之间判停止会导致「点了停止还在发」（实测停了还在跑 42 秒）。
@@ -1310,7 +1313,8 @@ def _run_plan(plan: dict, account: Optional[str] = None,
                 interaction_lock=INTERACTION_LOCK,
                 should_stop=lambda: not st["running"],
                 silent_send=bool(_cfg_now.get("silent_send", True)),
-                silent_hook=bool(_cfg_now.get("silent_hook", True)))
+                silent_hook=bool(_cfg_now.get("silent_hook", False)),
+                log_fn=RT.log)
         wx_ver = (
             (sender.detect_wechat_version() or "未知")
             if type(engine).__name__ == "SendEngine" else "stub"

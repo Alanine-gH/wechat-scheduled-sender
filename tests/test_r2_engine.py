@@ -1458,7 +1458,7 @@ class TestSilentSendAndTrayRestore(unittest.TestCase):
         import silent_hook as sh
         import settings as settings_mod
 
-        self.assertTrue(settings_mod.DEFAULTS["silent_hook"])
+        self.assertFalse(settings_mod.DEFAULTS["silent_hook"])
         self.assertIn("silent_hook", settings_mod.SCHEMA_KEYS)
 
         # 验证编译好的 wcs_cloak_x64.dll 体积轻量且导出 WcsCallWndProc
@@ -1473,22 +1473,11 @@ class TestSilentSendAndTrayRestore(unittest.TestCase):
         self.assertEqual(c4["tier"], sh.TIER_4_VISIBLE)
         sh.exit_silent_session(c4)
 
-        # Tier 1A (DWMWA_CLOAK) -> Tier 1B (WS_EX_LAYERED) -> Tier 2 -> Tier 3 逐级降级验证
+        # Tier 1 (WS_EX_LAYERED alpha=1) -> Tier 2 (out-of-proc) -> Tier 3 (fast restore) 逐级降级验证
         with mock.patch.object(sender_mod, "capture_window_state", return_value={"prev_fg": 999, "was_iconic": False, "was_visible": False}), \
                 mock.patch.object(sender_mod, "restore_window_state") as mock_restore:
-            # 0) Tier 1A (DWMWA_CLOAK) 成功
-            with mock.patch.object(sh, "_try_enable_tier1a_dwm", return_value=True), \
-                    mock.patch.object(sh, "_disable_tier1a_dwm") as mock_dis1a:
-                c1a = sh.enter_silent_session(201, silent_send=True, use_hook=True)
-                self.assertEqual(c1a["tier"], sh.TIER_1A_DWM)
-                sh.exit_silent_session(c1a)
-                mock_dis1a.assert_called_once_with(201)
-                mock_restore.assert_called_once()
-
-            # 1) Tier 1A 失败 -> 自动进入 Tier 1B (WS_EX_LAYERED)
-            mock_restore.reset_mock()
-            with mock.patch.object(sh, "_try_enable_tier1a_dwm", return_value=False), \
-                    mock.patch.object(sh, "_try_enable_tier1", return_value=True), \
+            # 1) Tier 1 (in-proc WS_EX_LAYERED alpha=1) 成功
+            with mock.patch.object(sh, "_try_enable_tier1", return_value=True), \
                     mock.patch.object(sh, "_disable_tier1") as mock_dis1:
                 c1 = sh.enter_silent_session(201, silent_send=True, use_hook=True)
                 self.assertEqual(c1["tier"], sh.TIER_1_CLOAK)
@@ -1496,10 +1485,9 @@ class TestSilentSendAndTrayRestore(unittest.TestCase):
                 mock_dis1.assert_called_once_with(201)
                 mock_restore.assert_called_once()
 
-            # 2) Tier 1A + 1B 失败 -> 自动降级 Tier 2 (WS_EX_LAYERED)
+            # 2) Tier 1 失败 -> 自动降级 Tier 2 (out-of-proc WS_EX_LAYERED)
             mock_restore.reset_mock()
-            with mock.patch.object(sh, "_try_enable_tier1a_dwm", return_value=False), \
-                    mock.patch.object(sh, "_try_enable_tier1", return_value=False), \
+            with mock.patch.object(sh, "_try_enable_tier1", return_value=False), \
                     mock.patch.object(sh, "_try_enable_tier2_layered", return_value=0x100), \
                     mock.patch.object(sh, "_disable_tier2_layered") as mock_dis2:
                 c2 = sh.enter_silent_session(201, silent_send=True, use_hook=True)
@@ -1508,10 +1496,9 @@ class TestSilentSendAndTrayRestore(unittest.TestCase):
                 mock_dis2.assert_called_once_with(201, 0x100)
                 mock_restore.assert_called_once()
 
-            # 3) Tier 1A + 1B + Tier 2 均失败 -> 自动降级 Tier 3 (快闪归位)
+            # 3) Tier 1 + Tier 2 均失败 -> 自动降级 Tier 3 (快闪归位)
             mock_restore.reset_mock()
-            with mock.patch.object(sh, "_try_enable_tier1a_dwm", return_value=False), \
-                    mock.patch.object(sh, "_try_enable_tier1", return_value=False), \
+            with mock.patch.object(sh, "_try_enable_tier1", return_value=False), \
                     mock.patch.object(sh, "_try_enable_tier2_layered", return_value=None):
                 c3 = sh.enter_silent_session(201, silent_send=True, use_hook=True)
                 self.assertEqual(c3["tier"], sh.TIER_3_RESTORE)

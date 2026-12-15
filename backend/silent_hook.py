@@ -307,9 +307,7 @@ def enter_silent_session(
     orig_ex: Optional[int] = None
 
     with _sender_mod._resolve_lock(lock):
-        if use_hook and _try_enable_tier1a_dwm(hwnd, dll_path=dll_path):
-            tier = TIER_1A_DWM
-        elif use_hook and _try_enable_tier1(hwnd, focus_spoof=focus_spoof, dll_path=dll_path):
+        if use_hook and _try_enable_tier1(hwnd, focus_spoof=False, dll_path=dll_path):
             tier = TIER_1_CLOAK
         else:
             orig_ex = _try_enable_tier2_layered(hwnd)

@@ -158,21 +158,8 @@ static void PatchModuleIat(HMODULE mod) {
 }
 
 static void InstallIatHooks(void) {
-    if (g_iat_active) return;
-    HMODULE u32 = GetModuleHandleW(L"user32.dll");
-    if (u32) {
-        g_orig_GetForegroundWindow = (PFN_GetWnd)GetProcAddress(u32, "GetForegroundWindow");
-        g_orig_GetActiveWindow     = (PFN_GetWnd)GetProcAddress(u32, "GetActiveWindow");
-        g_orig_GetFocus            = (PFN_GetWnd)GetProcAddress(u32, "GetFocus");
-        g_orig_GetKeyState         = (PFN_GetKey)GetProcAddress(u32, "GetKeyState");
-        g_orig_GetAsyncKeyState    = (PFN_GetKey)GetProcAddress(u32, "GetAsyncKeyState");
-    }
-    PatchModuleIat(GetModuleHandleW(NULL));
-    HMODULE wxDll = GetModuleHandleW(L"Weixin.dll");
-    if (wxDll) PatchModuleIat(wxDll);
-    HMODULE wxWin = GetModuleHandleW(L"WeChatWin.dll");
-    if (wxWin) PatchModuleIat(wxWin);
-    g_iat_active = (g_slot_count > 0);
+    // Disabled by default: patching IAT in CFG-protected Weixin.dll can trigger freezes/crashes on 4.2.x.
+    g_iat_active = FALSE;
 }
 
 static void RemoveIatHooks(void) {

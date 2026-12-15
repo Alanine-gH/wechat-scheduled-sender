@@ -1061,7 +1061,8 @@ class SendEngine:
         interaction_lock: Any = None,
         db: Any = None,
         silent_send: bool = True,
-        silent_hook: bool = True,
+        silent_hook: bool = False,
+        log_fn=None,
     ):
         # 兼容极少数把 should_stop 当作第 2 个位置参数的旧调用
         if callable(account) and should_stop is None:
@@ -1076,6 +1077,7 @@ class SendEngine:
         self.interaction_lock = interaction_lock if interaction_lock is not None else INTERACTION_LOCK
         self.silent_send = bool(silent_send)
         self.silent_hook = bool(silent_hook)
+        self.log_fn = log_fn
         self._send_count = 0
         self._no_foreground_mode = False
 
@@ -1127,6 +1129,14 @@ class SendEngine:
         finally:
             self._no_foreground_mode = False
             _sh.exit_silent_session(init_ctx, lock=self._lock())
+
+    def _log(self, level: str, msg: str) -> None:
+        fn = getattr(self, "log_fn", None)
+        if callable(fn):
+            try:
+                fn(level, msg)
+            except Exception:
+                pass
 
     def _ensure_visible(self) -> None:
         if getattr(self, "_no_foreground_mode", False):
@@ -1494,12 +1504,12 @@ class SendEngine:
             except Exception:
                 pass
 
-    def _search_list(self):
+    def _search_list(self, allow_walk: bool = False):
         if self.root is None:
             return None
         try:
             lst = self.root.ListControl(searchDepth=30, AutomationId="search_list")
-            if lst is not None and lst.Exists(0.25):
+            if lst is not None and lst.Exists(0.18):
                 return lst
         except Exception:
             pass
@@ -1507,22 +1517,23 @@ class SendEngine:
             for nm in ("搜索结果", "Search Results"):
                 try:
                     lst = self.root.ListControl(searchDepth=30, Name=nm)
-                    if lst is not None and lst.Exists(0.25):
+                    if lst is not None and lst.Exists(0.18):
                         return lst
                 except Exception:
                     continue
-        for ch in self._walk_controls(self.root, max_depth=10):
-            try:
-                if getattr(ch, "ControlTypeName", "") == "ListControl":
-                    aid = str(getattr(ch, "AutomationId", "") or "")
-                    nm = str(getattr(ch, "Name", "") or "")
-                    if aid == "search_list" or aid.endswith(".search_list"):
-                        if ch.Exists(0.2):
+        if allow_walk:
+            for ch in self._walk_controls(self.root, max_depth=8):
+                try:
+                    if getattr(ch, "ControlTypeName", "") == "ListControl":
+                        aid = str(getattr(ch, "AutomationId", "") or "")
+                        nm = str(getattr(ch, "Name", "") or "")
+                        if aid == "search_list" or aid.endswith(".search_list"):
+                            if ch.Exists(0.15):
+                                return ch
+                        if self.client_type == "3x" and nm in ("搜索结果", "Search Results") and ch.Exists(0.15):
                             return ch
-                    if self.client_type == "3x" and nm in ("搜索结果", "Search Results") and ch.Exists(0.2):
-                        return ch
-            except Exception:
-                continue
+                except Exception:
+                    continue
         return None
 
     def _session_list(self):
@@ -1882,19 +1893,9 @@ class SendEngine:
             except Exception:
                 pass
 
-            if box is not None and hasattr(box, "GetValuePattern"):
-                try:
-                    vp = box.GetValuePattern()
-                    if vp is not None:
-                        vp.SetValue(query)
-                        readback = getattr(vp, "Value", None)
-                        if readback == query:
-                            vp_ok = True
-                            entered = True
-                except Exception:
-                    vp_ok = False
-
-            if not vp_ok and getattr(self, "_no_foreground_mode", False):
+            # 优先走剪贴板 Ctrl+V / 键盘输入，确保 Qt 搜索框真正触发搜索列表弹窗；
+            # 仅在剪贴板与键盘路径不可用时才退回 ValuePattern.SetValue（4.2.1.11 上 SetValue 常不触发搜索下拉）
+            if getattr(self, "_no_foreground_mode", False):
                 try:
                     import silent_hook as _sh
                     if _sh.inproc_send_text(self.hwnd, query):
@@ -1902,7 +1903,7 @@ class SendEngine:
                 except Exception:
                     entered = False
 
-            if not vp_ok and not entered:
+            if not entered:
                 try:
                     import clipboard as CB
                 except Exception:
@@ -1928,12 +1929,27 @@ class SendEngine:
                         entered = True
                     except Exception:
                         entered = False
-                else:
-                    try:
-                        self._send_chars(query, wait_s=0.05)
-                        entered = True
-                    except Exception:
-                        entered = False
+
+            if not entered:
+                try:
+                    self._send_chars(query, wait_s=0.05)
+                    entered = True
+                except Exception:
+                    entered = False
+
+            # 若剪贴板/按键后回读仍不等于 query（如测试桩或部分控件），再补一次 ValuePattern.SetValue
+            rb_after = self._read_search_edit_text(box) if box is not None else None
+            if (not entered or (rb_after is not None and rb_after != query)) and box is not None and hasattr(box, "GetValuePattern"):
+                try:
+                    vp = box.GetValuePattern()
+                    if vp is not None:
+                        vp.SetValue(query)
+                        readback = getattr(vp, "Value", None)
+                        if readback == query:
+                            vp_ok = True
+                            entered = True
+                except Exception:
+                    vp_ok = False
 
         # 锁外等待剪贴板粘贴生效后再安全清理（绝不在锁内粘贴后立刻 EmptyClipboard）
         if used_clipboard and clip_seq is not None:
@@ -2044,6 +2060,55 @@ class SendEngine:
 
         return False, bool(clicked or invoked or local_idx >= 0)
 
+    def _try_open_from_visible_session_list(
+        self,
+        kw: str,
+        display: Optional[str],
+        uname: Optional[str],
+        max_items: int = 15,
+        strict_fast: bool = True,
+    ) -> bool:
+        """在不滚动的前提下检查当前可见 #session_list 顶部条目是否命中目标。"""
+        if self.root is None or self.cancelled():
+            return False
+        try:
+            slst = self._session_list()
+            if slst is None or not hasattr(slst, "GetChildren"):
+                return False
+            items = (slst.GetChildren() or [])[:max_items]
+            matches = []
+            for sit in items:
+                s_aid = (getattr(sit, "AutomationId", None) or "").strip()
+                s_uname = s_aid[len("session_item_"):].strip() if s_aid.startswith("session_item_") else ""
+                if uname and s_uname and s_uname != uname:
+                    continue
+                if uname and s_uname == uname:
+                    matches.append((3, sit, s_uname))
+                    break
+                s_names = self._extract_item_names(sit)
+                score = max((_titles_match(sn, [kw, display or ""]) for sn in s_names), default=0)
+                min_score = 3 if strict_fast else 2
+                if score >= min_score:
+                    matches.append((score, sit, s_uname))
+            if not matches:
+                return False
+            if strict_fast and not uname and len(matches) > 1:
+                return False
+            _score, sit, s_uname = matches[0]
+            with self._lock():
+                self._reassert_foreground()
+                self._click(sit)
+            if self._verify_chat(kw, display, timeout=1.4):
+                self._last_opened_username = uname or (s_uname if self._is_id_suffix(s_uname) else None)
+                if self._panel_present():
+                    self._escape_panels(2)
+                self.last_open_error = None
+                self.last_open_reason = None
+                return True
+        except Exception:
+            return False
+        return False
+
     def open_chat(self, target: str, display: Optional[str] = None,
                   username: Optional[str] = None,
                   timeout: float = 12.0) -> Tuple[bool, str]:
@@ -2097,6 +2162,10 @@ class SendEngine:
                 self.last_open_error = "search_focus_lost: 控件树未就绪，无法打开「%s」" % kw
                 return False, self.last_open_reason
 
+            # Step 0.5: 若目标就在当前可见会话列表顶部且精确唯一命中，直接点击打开（免去 Ctrl+F 搜索）
+            if self._try_open_from_visible_session_list(kw, display, uname, max_items=15, strict_fast=True):
+                return True, ""
+
             # Step 1: 生成渐进搜索词序列
             queries = search_keys(target, display=display, max_keys=5)
             if not queries:
@@ -2142,6 +2211,7 @@ class SendEngine:
                 stable_hits = 0
                 refocused_once = False
 
+                poll_iter = 0
                 while time.monotonic() < poll_end and not self.cancelled():
                     if had_os_window and win32gui is not None and hasattr(win32gui, "IsWindow"):
                         try:
@@ -2149,7 +2219,8 @@ class SendEngine:
                                 break
                         except Exception:
                             pass
-                    lst = self._search_list()
+                    lst = self._search_list(allow_walk=(poll_iter == 0 or poll_iter % 8 == 0))
+                    poll_iter += 1
                     if lst is not None:
                         candidates, out_of_scope = self._collect_search_candidates(lst)
                         cur_cnt = len(candidates)
@@ -2250,31 +2321,9 @@ class SendEngine:
                         saw_header_mismatch = True
 
             # Step 4.5: 若原生搜索未命中但目标就在当前可见会话列表（如置顶「测试」群），做一次快速会话列表兜底
-            if not self.cancelled():
-                try:
-                    slst = self._session_list()
-                    if slst is not None and hasattr(slst, "GetChildren"):
-                        for sit in (slst.GetChildren() or [])[:30]:
-                            s_aid = (getattr(sit, "AutomationId", None) or "").strip()
-                            s_uname = s_aid[len("session_item_"):].strip() if s_aid.startswith("session_item_") else ""
-                            if uname and s_uname and s_uname != uname:
-                                continue
-                            s_names = self._extract_item_names(sit)
-                            score = max((self._titles_match(sn, [kw, display or ""]) for sn in s_names), default=0) if hasattr(self, "_titles_match") else _titles_match(s_names[0] if s_names else "", [kw, display or ""])
-                            if (uname and s_uname == uname) or score >= 2:
-                                with self._lock():
-                                    self._reassert_foreground()
-                                    self._click(sit)
-                                if self._verify_chat(kw, display, timeout=1.5):
-                                    self._last_opened_username = uname or (s_uname if self._is_id_suffix(s_uname) else None)
-                                    if self._panel_present():
-                                        self._escape_panels(2)
-                                    self.last_open_error = None
-                                    self.last_open_reason = None
-                                    search_touched = False
-                                    return True, ""
-                except Exception:
-                    pass
+            if not self.cancelled() and self._try_open_from_visible_session_list(kw, display, uname, max_items=30, strict_fast=False):
+                search_touched = False
+                return True, ""
 
             # Step 5: 失败统一清理搜索框并给出明确诊断 token
             if search_touched:
@@ -2754,6 +2803,7 @@ class SendEngine:
 
             # 若在 Tier 1A（DWMWA_CLOAK 零抢焦点）下打开会话失败，先自动降级到 Tier 1B（WS_EX_LAYERED 透明可见）重试
             if not opened and not self.cancelled() and s_ctx.get("tier") == _sh.TIER_1A_DWM:
+                self._log("WARN", "隐身模式(%s)打开「%s」未成功（%s），自动降级重试…" % (s_ctx.get("tier"), display or target, open_err or "timeout"))
                 if _sh.degrade_to_tier1b(s_ctx, lock=self._lock()):
                     self._no_foreground_mode = False
                     res["silent_tier"] = s_ctx.get("tier")
@@ -2771,6 +2821,7 @@ class SendEngine:
 
             # 若在 Tier 1A/1B/2（隐身/透明）下打开会话仍失败，立即自动降级到 Tier 3（可见归位）重试一次
             if not opened and not self.cancelled() and s_ctx.get("tier") in (_sh.TIER_1A_DWM, _sh.TIER_1_CLOAK, _sh.TIER_2_LAYERED):
+                self._log("WARN", "透明/隐身模式(%s)打开「%s」未成功（%s），自动降级到可见归位模式重试…" % (s_ctx.get("tier"), display or target, open_err or "timeout"))
                 _sh.degrade_to_tier3(s_ctx, lock=self._lock())
                 self._no_foreground_mode = False
                 res["silent_tier"] = s_ctx.get("tier")
