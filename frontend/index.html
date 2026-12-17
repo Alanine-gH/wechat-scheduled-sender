@@ -45,8 +45,8 @@
   details.fold-card>summary::after{content:'展开 ▾';font-size:12px;font-weight:400;color:var(--ink2);margin-left:auto}
   details.fold-card[open]>summary::after{content:'收起 ▴'}
   details.fold-card .fold-body{padding:0 22px 18px;border-top:1px solid var(--line-soft)}
-  .dev-panel{border-color:var(--note-line);background:rgba(6,10,19,.55);color:var(--ink)}
-  [data-theme="light"] .dev-panel{background:rgba(15,23,42,.82);color:#e2e8f0}
+  .dev-panel{border-color:var(--note-line);background:var(--glass);color:var(--ink)}
+  [data-theme="light"] .dev-panel{background:rgba(255,255,255,.78);color:var(--ink)}
   .dev-panel h2{color:inherit}
   .dev-panel .hint{color:var(--ink2)}
   .dev-shield{padding:8px 12px;border-radius:12px;background:var(--ok-bg);border:1px solid var(--ok-line);
@@ -660,10 +660,10 @@
 
         <div id="dataRootBox" class="dataroot">
           <style>
-            #dataRootBox { margin-top:12px; padding:12px 14px; border:1px solid var(--line);
-                           border-radius:10px; background:#fbfcfe;
+            #dataRootBox { margin-top:12px; padding:12px 14px; border:1px solid var(--glass-line);
+                           border-radius:14px; background:var(--glass); color:var(--ink);
                            transition: box-shadow .22s var(--ease), border-color .22s var(--ease); }
-            #dataRootBox:hover { border-color:#b9cdf3; box-shadow:0 2px 12px rgba(37,99,235,.08); }
+            #dataRootBox:hover { border-color:var(--accent); box-shadow:0 4px 18px rgba(0,0,0,.18); }
             #dataRootBox .dr-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
             #dataRootBox .dr-path { font-family:ui-monospace,Consolas,monospace; font-size:12px;
                                     color:var(--ink2); word-break:break-all; }

@@ -89,3 +89,8 @@ wechatauto_logs/
 # 需要分享时：gh release upload <tag> 宣传视频/*.mp4
 宣传视频/
 vendor/
+
+# --- C++20 编译产物与第三方 SDK ---
+cpp/build/
+cpp/third_party/
+dist/

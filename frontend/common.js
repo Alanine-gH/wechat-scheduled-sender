@@ -111,6 +111,13 @@ function toggleTheme(){
         }
       });
     }
+    if(typeof window !== 'undefined' && typeof window.addEventListener === 'function'){
+      window.addEventListener('storage', (ev) => {
+        if(ev && ev.key === 'wcs_theme' && (ev.newValue === 'light' || ev.newValue === 'dark')){
+          applyTheme(ev.newValue);
+        }
+      });
+    }
   }catch(_){}
 })();
 
