@@ -139,10 +139,7 @@ struct SilentSession {
                 used_dwm_cloak = true;
                 ctl.send_ctl(hwnd, CMD_IAT_INSTALL);
                 ctl.send_ctl(hwnd, CMD_FOCUS_SPOOF, 1);
-                if (was_iconic || !was_visible) {
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    if (was_iconic) ShowWindow(hwnd, SW_RESTORE);
-                }
+                wake_normal();
                 tier = "tier1a_dwm_inproc";
                 return;
             }

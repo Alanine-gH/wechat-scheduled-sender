@@ -609,12 +609,14 @@ public:
         }
 
         // 2. Focus chat input & send media / text
-        auto focus_input = [&]() {
+        auto focus_input = [&]() -> bool {
             auto inp = find_first_by_aid(uia.ptr, root.ptr, "chat_input_field");
             if (inp) {
                 click_element_center(inp.ptr);
-                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                return true;
             }
+            return false;
         };
 
         auto do_media = [&]() -> bool {
@@ -623,14 +625,17 @@ public:
                 res.error = "Media file not found: " + media_path;
                 return false;
             }
-            focus_input();
+            if (!focus_input()) {
+                res.error = "未找到聊天输入框 (chat_input_field)";
+                return false;
+            }
             if (!set_clipboard_file(media_path)) {
                 res.error = "Failed setting clipboard file";
                 return false;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
             send_key_combo(VK_CONTROL, 'V');
-            std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
             send_key_combo(0, VK_RETURN);
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             return true;
@@ -638,12 +643,15 @@ public:
 
         auto do_text = [&]() -> bool {
             if (trim(text).empty()) return true;
-            focus_input();
+            if (!focus_input()) {
+                res.error = "未找到聊天输入框 (chat_input_field)";
+                return false;
+            }
             if (!set_clipboard_text(text)) {
                 res.error = "Failed setting clipboard text";
                 return false;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
             send_key_combo(VK_CONTROL, 'V');
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
             send_key_combo(0, VK_RETURN);

@@ -43,7 +43,7 @@ struct AccountSlot {
     std::string current_target;
     std::string phase = "idle";
     int64_t started_at = 0;
-    std::vector<std::string> logs;
+    std::vector<json> logs;
 };
 
 class AppEngine {
@@ -81,18 +81,21 @@ public:
     const std::string& data_dir() const { return data_dir_; }
     const std::string& root_dir() const { return root_dir_; }
 
-    void append_log(const std::string& account, const std::string& msg) {
-        std::string line = now_time_hms() + " ";
-        if (!account.empty()) line += "[" + account + "] ";
-        line += msg;
+    void append_log(const std::string& account, const std::string& msg, const std::string& level = "info") {
+        json entry{
+            {"time", now_time_hms()},
+            {"level", level},
+            {"msg", msg},
+            {"account", account}
+        };
         std::lock_guard<std::mutex> lk(rt_mu_);
-        global_logs_.push_back(line);
+        global_logs_.push_back(entry);
         if (global_logs_.size() > 600) {
             global_logs_.erase(global_logs_.begin(), global_logs_.begin() + 100);
         }
         auto& sl = slots_[account];
         sl.account = account;
-        sl.logs.push_back(line);
+        sl.logs.push_back(entry);
         if (sl.logs.size() > 400) {
             sl.logs.erase(sl.logs.begin(), sl.logs.begin() + 100);
         }
@@ -563,23 +566,36 @@ public:
         auto s = settings_.load();
         auto wdir = wxdb::detect_wechat_dir(s.value("wechat_db_dir", ""));
         auto wins = uia::find_wechat_windows();
+        bool dir_ok = !wdir.dir.empty();
+        bool win_ok = !wins.empty();
+        bool all_ok = dir_ok && win_ok;
         json checks = json::array();
         checks.push_back(json{
             {"name", "微信数据目录"},
-            {"ok", !wdir.dir.empty()},
-            {"detail", wdir.dir.empty() ? "未找到" : (wdir.dir + " (" + wdir.source + ")")}
+            {"status", dir_ok ? "ok" : "fail"},
+            {"ok", dir_ok},
+            {"detail", dir_ok ? (wdir.dir + " (" + wdir.source + ")") : "未找到"},
+            {"hint", dir_ok ? "" : "请在设置页手动指定微信文件目录"}
         });
         checks.push_back(json{
             {"name", "微信客户端窗口"},
-            {"ok", !wins.empty()},
-            {"detail", wins.empty() ? "未检测到运行中的微信" : ("已检测到 " + std::to_string(wins.size()) + " 个窗口")}
+            {"status", win_ok ? "ok" : "fail"},
+            {"ok", win_ok},
+            {"detail", win_ok ? ("已检测到 " + std::to_string(wins.size()) + " 个窗口") : "未检测到运行中的微信"},
+            {"hint", win_ok ? "" : "请先启动并登录微信客户端"}
         });
         checks.push_back(json{
             {"name", "数据目录可写性"},
+            {"status", "ok"},
             {"ok", true},
-            {"detail", data_dir_}
+            {"detail", data_dir_},
+            {"hint", ""}
         });
-        return json{{"ok", true}, {"checks", std::move(checks)}};
+        return json{
+            {"ok", all_ok},
+            {"summary", all_ok ? "全部自检项通过" : "部分自检项未通过，请查看建议"},
+            {"checks", std::move(checks)}
+        };
     }
 
     SettingsStore& settings() { return settings_; }
@@ -590,7 +606,9 @@ public:
         std::string logs_txt;
         {
             std::lock_guard<std::mutex> lk(rt_mu_);
-            for (const auto& ln : global_logs_) logs_txt += ln + "\n";
+            for (const auto& entry : global_logs_) {
+                logs_txt += entry.value("time", "") + " [" + entry.value("account", "") + "] " + entry.value("msg", "") + "\n";
+            }
         }
         std::vector<std::pair<std::string, std::string>> files = {
             {"runtime_logs.txt", logs_txt},
@@ -1024,7 +1042,7 @@ private:
     std::atomic<int> myhist_done_{0};
     std::atomic<int> myhist_total_{0};
     std::map<std::string, AccountSlot> slots_;
-    std::vector<std::string> global_logs_;
+    std::vector<json> global_logs_;
 };
 
 // ---------------------------------------------------------------------------
