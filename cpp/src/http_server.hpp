@@ -142,11 +142,19 @@ public:
                     for (const auto& d : dirs) {
                         std::string wxid = wide_to_utf8(fs::path(utf8_to_wide(d)).filename().wstring());
                         std::string cdb = wide_to_utf8((fs::path(utf8_to_wide(d)) / L"db_storage" / L"contact" / L"contact.db").wstring());
+                        std::string sdb = wide_to_utf8((fs::path(utf8_to_wide(d)) / L"db_storage" / L"session" / L"session.db").wstring());
+                        std::string mdb = wide_to_utf8((fs::path(utf8_to_wide(d)) / L"db_storage" / L"message" / L"message_0.db").wstring());
                         for (const auto& cand : cands) {
-                            if (wxdb::verify_key_for_db(cdb, cand)) {
-                                key_cache_.set_key(wxid, wxdb::bytes_to_hex(cand.data(), cand.size()));
+                            std::string hex = wxdb::bytes_to_hex(cand.data(), cand.size());
+                            if (key_cache_.get_key(wxid).empty() && wxdb::verify_key_for_db(cdb, cand)) {
+                                key_cache_.set_key(wxid, hex);
                                 if (active_wxid.empty()) active_wxid = wxid;
-                                break;
+                            }
+                            if (key_cache_.get_key(wxid + "|session.db").empty() && wxdb::verify_key_for_db(sdb, cand)) {
+                                key_cache_.set_key(wxid + "|session.db", hex);
+                            }
+                            if (key_cache_.get_key(wxid + "|message_0.db").empty() && wxdb::verify_key_for_db(mdb, cand)) {
+                                key_cache_.set_key(wxid + "|message_0.db", hex);
                             }
                         }
                     }
@@ -805,7 +813,8 @@ private:
         std::string wxid = trim(account).empty() ? current_account() : trim(account);
         std::string adir = find_account_dir(wxid);
         if (adir.empty()) return json{{"ok", false}, {"error", "未找到账号目录"}, {"added", 0}};
-        std::string mkey = key_cache_.get_key(wxid);
+        std::string mkey = key_cache_.get_key(wxid + "|session.db");
+        if (mkey.empty()) mkey = key_cache_.get_key(wxid);
         if (mkey.empty()) return json{{"ok", false}, {"error", "缺少数据库密钥"}, {"added", 0}};
         std::string sess_db = wide_to_utf8((fs::path(utf8_to_wide(adir)) / L"db_storage" / L"session" / L"session.db").wstring());
         wxdb::MemSqliteDb db;
@@ -1190,7 +1199,7 @@ private:
         }
         auto query = parse_query(query_str);
 
-        if (path == "/api/logs/zip") {
+        if (path == "/api/logs/zip" || path == "/api/logs/download") {
             if (!engine_.token().empty() && headers["x-token"] != engine_.token() && query["token"] != engine_.token()) {
                 send_response(cli, 401, "application/json; charset=utf-8", R"({"ok":false,"error":"unauthorized"})");
                 closesocket(cli);
@@ -1523,6 +1532,20 @@ private:
                 md = read_file_bytes(wide_to_utf8(fs::path(utf8_to_wide(engine_.root_dir())) / L"README.md"));
             }
             return json{{"ok", true}, {"markdown", md}};
+        }
+        if (path == "/api/dev/diagnostics") {
+            return json{
+                {"ok", true},
+                {"version", APP_VERSION},
+                {"python_version", "C++20 + WebView2"},
+                {"runtime", {{"active_slots", 0}, {"reserving_count", 0}}},
+                {"errors", json::array()},
+                {"http", json::array()},
+                {"logs", engine_.get_status()["logs"]}
+            };
+        }
+        if (path == "/api/dev/clear" && method == "POST") {
+            return json{{"ok", true}};
         }
         if (path == "/api/update/check") {
             bool force = (q.count("force") && (q.at("force") == "1" || q.at("force") == "true")) ||
