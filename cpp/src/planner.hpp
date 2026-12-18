@@ -268,6 +268,7 @@ inline json build_plan(
         {"target_coverage", static_cast<int>(covered_targets.size())},
         {"total_wait_seconds", total_wait_seconds},
         {"round_plans", plan_rounds},
+        {"assignments", plan_rounds},
         {"plan", std::move(plan_rounds)}
     };
 }

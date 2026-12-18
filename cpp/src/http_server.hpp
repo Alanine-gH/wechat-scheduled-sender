@@ -605,10 +605,11 @@ private:
     void run_send_worker(const std::string& account, const json& body) {
         auto s = settings_.load();
         bool silent = body.value("silent_send", s.value("silent_send", true));
-        int rounds = body.value("rounds", 1);
-        int per_round = body.value("per_round", 0);
-        int iv_min = body.value("interval_min", s.value("interval_min", 10));
-        int iv_max = body.value("interval_max", s.value("interval_max", 30));
+        const json& psrc = (body.contains("plan") && body["plan"].is_object()) ? body["plan"] : body;
+        int rounds = psrc.value("rounds", body.value("rounds", 1));
+        int per_round = psrc.value("per_round", body.value("per_round", 0));
+        int iv_min = psrc.value("interval_min", body.value("interval_min", s.value("interval_min", 10)));
+        int iv_max = psrc.value("interval_max", body.value("interval_max", s.value("interval_max", 30)));
         int retry_times = s.value("retry_times", 1);
         int retry_delay = s.value("retry_delay_seconds", 3);
 
