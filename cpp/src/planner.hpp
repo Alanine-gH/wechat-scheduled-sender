@@ -237,14 +237,24 @@ inline json build_plan(
             }
         }
 
+        int round_wait = 0;
+        std::vector<std::string> round_msgs;
+        for (const auto& pr : pairs) {
+            round_wait += pr.value("wait_seconds", 0);
+            round_msgs.push_back(pr.value("text", ""));
+        }
         plan_rounds.push_back(json{
             {"round", r},
-            {"delay_seconds", 0},
+            {"index", r},
+            {"delay_seconds", round_wait},
+            {"count", static_cast<int>(pairs.size())},
+            {"messages", std::move(round_msgs)},
             {"pairs", std::move(pairs)}
         });
     }
 
     return json{
+        {"mode", "rounds"},
         {"seed_date", seed_date},
         {"rounds", rounds},
         {"per_round", per_round},
@@ -252,10 +262,12 @@ inline json build_plan(
         {"interval_max", i_max},
         {"total_messages", total_messages},
         {"target_count", static_cast<int>(entries.size())},
+        {"estimated_seconds", total_wait_seconds},
         {"media_count", media_count},
         {"media_first", media_first},
         {"target_coverage", static_cast<int>(covered_targets.size())},
         {"total_wait_seconds", total_wait_seconds},
+        {"round_plans", plan_rounds},
         {"plan", std::move(plan_rounds)}
     };
 }

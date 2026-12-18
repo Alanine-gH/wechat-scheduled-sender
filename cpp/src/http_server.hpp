@@ -196,8 +196,12 @@ public:
         auto wins = uia::find_wechat_windows();
         auto s = settings_.load();
         auto wdir = wxdb::detect_wechat_dir(s.value("wechat_db_dir", ""));
+        std::string cur_acc = current_account();
         json jwins = json::array();
-        for (const auto& w : wins) {
+        json jinsts = json::array();
+        for (size_t i = 0; i < wins.size(); ++i) {
+            const auto& w = wins[i];
+            std::string acc = (i == 0 && !cur_acc.empty()) ? cur_acc : "";
             jwins.push_back(json{
                 {"hwnd", reinterpret_cast<uintptr_t>(w.hwnd)},
                 {"pid", static_cast<uint32_t>(w.pid)},
@@ -206,11 +210,27 @@ public:
                 {"visible", w.visible},
                 {"minimized", w.minimized}
             });
+            bool slot_running = false;
+            if (!acc.empty()) {
+                std::lock_guard<std::mutex> lk(rt_mu_);
+                if (slots_.count(acc)) slot_running = slots_.at(acc).running;
+            }
+            jinsts.push_back(json{
+                {"hwnd", reinterpret_cast<uintptr_t>(w.hwnd)},
+                {"pid", static_cast<uint32_t>(w.pid)},
+                {"account", acc},
+                {"wxid", acc},
+                {"nickname", acc.empty() ? w.title : acc},
+                {"bound", !acc.empty()},
+                {"running", slot_running}
+            });
         }
         return json{
             {"ok", true},
+            {"found", !wins.empty()},
             {"running", !wins.empty()},
             {"windows", std::move(jwins)},
+            {"instances", std::move(jinsts)},
             {"wechat_dir", wdir.dir},
             {"wechat_dir_source", wdir.source}
         };
@@ -445,6 +465,13 @@ public:
                 {"sent", sl.sent},
                 {"failed", sl.failed},
                 {"total", sl.total},
+                {"progress", json{
+                    {"round", sl.round},
+                    {"total_rounds", sl.total_rounds},
+                    {"sent", sl.sent},
+                    {"failed", sl.failed},
+                    {"total", sl.total}
+                }},
                 {"current_target", sl.current_target},
                 {"phase", sl.phase},
                 {"started_at", sl.started_at},
@@ -511,10 +538,12 @@ public:
             try { d = json::parse(raw); } catch (...) {}
         }
         auto s = settings_.load();
+        bool en = s.value("auto_enabled", false);
         d["ok"] = true;
-        d["enabled"] = s.value("auto_enabled", false);
+        d["enabled"] = en;
         d["start_at"] = s.value("start_at", "20:00");
         d["grace_minutes"] = s.value("auto_grace_minutes", 30);
+        d["reason"] = en ? "已启用，等待到点触发" : "未启用自动运行";
         if (!d.contains("targets")) d["targets"] = json::array();
         return d;
     }
@@ -1349,8 +1378,7 @@ private:
                 body.value("interval_max", s.value("interval_max", 30)),
                 mc.value("by_target", json::object()), mc.value("media_first", true), &err);
             if (p.is_null()) return json{{"ok", false}, {"error", err}};
-            p["ok"] = true;
-            return p;
+            return json{{"ok", true}, {"plan", std::move(p)}};
         }
         if (path == "/api/start" && method == "POST") return engine_.start_send(body);
         if (path == "/api/start-dual" && method == "POST") {
