@@ -1,13 +1,13 @@
-# 微信定时群发控制台（Electron 桌面版 · v2.3.0）
+# 微信定时群发控制台（C++20 原生引擎 + WebView2 · v3.0.0）
 
-基于 **UIA 语义控件与微信原生搜索**驱动 **Windows 微信 3.x / 4.x** 桌面客户端的定时群发工具。
+基于 **C++20 原生引擎 + Windows WebView2 + COM UIAutomation** 驱动 **Windows 微信 3.x / 4.x** 桌面客户端的定时群发工具。
 
-- **所有用户文件都不在 `~` / `%APPDATA%` / `%TEMP%` 下**，也不在安装目录里，
-  而是放在安装目录**同级**的 `WeChatSender-Data\`（可在「7 · 设置、更新与数据目录 →
-  用户数据目录」里自定义）。原因见下方「升级与用户数据」。
-- **微信原生搜索查找会话（v2.3.0）**：兼容微信 3.x（`WeChatMainWndForPC`）与 4.x（`QWindowIcon`），
-  自适应不同窗口尺寸、位置与缩放（含窄屏搜索框折叠恢复），支持特殊符号群名渐进检索、同名 `username` 区分与网络结果屏蔽，彻底告别旧版滚轮翻屏。
-- **整数秒级间隔与内置使用手册（v2.3.0）**：消息发送间隔统一为整数秒（`1 ~ 36000` 秒，默认 `180 ~ 300` 秒）；打包内嵌 `docs/使用说明-给使用者.md` 与离线手册查看器 `frontend/help.html`，含完整排障方法与一键反馈/日志模板。
+- **全新 C++20 + WebView2 架构（v3.0.0）**：彻底告别 Electron 与 Python 运行时，安装包体积缩减至约 **3.3 MB**（原 121 MB），运行时常驻内存低至 **11 ~ 15 MB**，秒级启动、零 Python 环境依赖。
+- **分支说明**：
+  - `main` 分支：C++20 + WebView2 现行维护主线（v3.0.0+，详见 [DEVELOPMENT.md](docs/DEVELOPMENT.md)）。
+  - `python-legacy` 分支：历史 Python + Electron 版本（v2.3.0，已冻结停止维护）。
+- **微信原生搜索与数据库直读**：Windows CNG 硬件加速解密 `contact.db`（180+ 群聊与好友百毫秒内内存加载，零明文落盘），支持 `xwechat\config\*.ini` 自动定位微信数据目录，支持微信原生搜索、`WS_EX_LAYERED alpha=1` 静默发送与 `ValuePattern` 粘贴校验。
+- **整数秒级间隔与内置使用手册**：消息发送间隔统一为整数秒（`1 ~ 36000` 秒）；打包内嵌 `docs/使用说明-给使用者.md` 与离线手册查看器 `frontend/help.html`，含完整排障方法与一键排查日志打包。
 
 ---
 
@@ -15,34 +15,20 @@
 
 ### 下载安装包（普通用户看这里）
 
-两处内容相同，任选其一：
-
 | 渠道 | 地址 |
 |---|---|
-| **百度网盘**（国内直连，推荐） | `https://pan.baidu.com/s/1uX-YcOyonI7ALNkEY-WtnQ?pwd=c26c`　提取码 **c26c** |
-| GitHub Releases | https://github.com/Alanine-gH/wechat-scheduled-sender/releases |
+| GitHub Releases（推荐） | https://github.com/Alanine-gH/wechat-scheduled-sender/releases/latest |
+| **百度网盘**（国内备用） | `https://pan.baidu.com/s/1uX-YcOyonI7ALNkEY-WtnQ?pwd=c26c`　提取码 **c26c** |
 
-- 安装包文件名 `WeChatSender-2.3.0-x64.exe`，**已内置 Python 与使用手册，目标电脑无需另装**
+- 安装包文件名 `WeChatSender-Setup-3.0.0-x64.exe`（仅需系统自带 Edge WebView2 Runtime，Windows 10/11 已默认预装）
 - 未做代码签名，双击时 Windows 提示「未知发布者」选「仍要运行」
-- 仍建议装到 D 盘一个可写目录（例如 `D:\WeChatSender`），不建议装在 `C:\Program Files` / `D:\Program Files` 下（虽已兼容自动将用户数据改存 `%LOCALAPPDATA%\WeChatSender-Data`、不会再启动报错，但装在可写目录更便于备份迁移且升级无需额外提权）
-- 详细使用教程见 [使用说明-给使用者.md](docs/使用说明-给使用者.md)
-- 程序内也有入口：「7 · 设置、更新与数据目录」中的「检查更新」和「百度网盘下载」
+- **仍建议装到可写目录**（如 `%LOCALAPPDATA%\Programs\WeChatSender` 或 `D:\WeChatSender`），不建议装在 `Program Files` 下（虽已兼容自动回退用户数据至 `%LOCALAPPDATA%\WeChatSender-Data`，但可写目录更便于备份迁移且升级无需额外提权）
+- 详细使用教程见 [使用说明-给使用者.md](docs/使用说明-给使用者.md)；开发者编译与架构规范见 [DEVELOPMENT.md](docs/DEVELOPMENT.md)
 
 ### 升级与用户数据
 
-**用户数据保存在安装目录之外的同级目录**（默认 `<安装目录的父目录>\WeChatSender-Data\`），
-不在 `~` / `%APPDATA%` 下，也不在安装目录里。
-
-这样做是因为 NSIS 覆盖安装 / 卸载会执行 `RMDir /r $INSTDIR` 把整个安装目录删光：
-
-| 项 | 位置 |
-|---|---|
-| 程序本体 | `<安装目录>\`（升级时会被整体替换） |
-| `data/` `logs/` `shots/` `cache/` `tmp/` `runtime/` | `<数据根>\`（升级/卸载都不碰） |
-| 下载的新版安装包 | `<数据根>\updates\`（不在安装目录内） |
-
-升级流程：点「检查更新 → 下载安装包 → 退出并安装」，会弹确认框，确认后程序
-**自动退出**（释放被占用的 exe 与 Python 边车）并延迟启动安装包。
+- 覆盖安装自动继承旧版 `InstallDir`（兼容 v2.x 卸载注册表与常见目录），用户数据、配置与日志目录与安装包分离，升级互不影响。
+- 应用内「7 · 设置、更新与数据目录 → 检查更新」支持直接检测并一键下载最新安装包。
 不要在运行中的程序里直接双击安装包，否则安装器删不掉被占用的目录。
 
 自定义数据目录：「6 · 设置与运维 → 用户数据目录 → 自定义目录…」，重启后生效。

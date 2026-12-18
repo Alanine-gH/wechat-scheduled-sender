@@ -12,4 +12,4 @@ if not exist "dist" mkdir "dist"
 echo [2/2] 打包 Windows x64 安装包...
 "%NSIS%" /INPUTCHARSET UTF8 /V2 "cpp\installer.nsi"
 if errorlevel 1 exit /b 1
-echo 打包完成: dist\WeChatSender-Setup-3.0.0-beta-x64.exe
+echo 打包完成: dist\WeChatSender-Setup-3.0.0-x64.exe

@@ -78,7 +78,7 @@ void init_tray_icon(HWND hwnd) {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = g_app_icon;
-    wcscpy_s(g_nid.szTip, L"微信群发助手 3.0.0-beta");
+    wcscpy_s(g_nid.szTip, L"微信群发助手 3.0.0");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 }
 
@@ -451,7 +451,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     RegisterClassExW(&wc);
 
     g_main.hwnd = CreateWindowExW(
-        0, wc.lpszClassName, L"微信群发助手 3.0.0-beta (C++20 + WebView2)",
+        0, wc.lpszClassName, L"微信群发助手 3.0.0 (C++20 + WebView2)",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 840,
         nullptr, nullptr, hInst, nullptr);
 
