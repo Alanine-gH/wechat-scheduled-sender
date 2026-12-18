@@ -609,14 +609,28 @@ public:
         }
 
         // 2. Focus chat input & send media / text
-        auto focus_input = [&]() -> bool {
+        auto focus_input = [&]() -> ComPtr<IUIAutomationElement> {
             auto inp = find_first_by_aid(uia.ptr, root.ptr, "chat_input_field");
             if (inp) {
+                inp->SetFocus();
                 click_element_center(inp.ptr);
-                std::this_thread::sleep_for(std::chrono::milliseconds(80));
-                return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
-            return false;
+            return inp;
+        };
+
+        auto get_elem_value = [](IUIAutomationElement* el) -> std::string {
+            if (!el) return "";
+            ComPtr<IUIAutomationValuePattern> vp;
+            if (SUCCEEDED(el->GetCurrentPattern(UIA_ValuePatternId, reinterpret_cast<IUnknown**>(vp.put()))) && vp) {
+                BSTR b = nullptr;
+                if (SUCCEEDED(vp->get_CurrentValue(&b)) && b) {
+                    std::string s = bstr_to_utf8(b);
+                    SysFreeString(b);
+                    return s;
+                }
+            }
+            return "";
         };
 
         auto do_media = [&]() -> bool {
@@ -633,7 +647,7 @@ public:
                 res.error = "Failed setting clipboard file";
                 return false;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
             send_key_combo(VK_CONTROL, 'V');
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             send_key_combo(0, VK_RETURN);
@@ -643,7 +657,8 @@ public:
 
         auto do_text = [&]() -> bool {
             if (trim(text).empty()) return true;
-            if (!focus_input()) {
+            auto inp = focus_input();
+            if (!inp) {
                 res.error = "未找到聊天输入框 (chat_input_field)";
                 return false;
             }
@@ -651,11 +666,31 @@ public:
                 res.error = "Failed setting clipboard text";
                 return false;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
             send_key_combo(VK_CONTROL, 'V');
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            std::this_thread::sleep_for(std::chrono::milliseconds(180));
+
+            // Retry once if ValuePattern shows empty
+            if (trim(get_elem_value(inp.ptr)).empty()) {
+                inp->SetFocus();
+                click_element_center(inp.ptr);
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                set_clipboard_text(text);
+                send_key_combo(VK_CONTROL, 'V');
+                std::this_thread::sleep_for(std::chrono::milliseconds(180));
+            }
+
             send_key_combo(0, VK_RETURN);
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+            // If still not cleared, try clicking send button
+            if (!trim(get_elem_value(inp.ptr)).empty()) {
+                auto sbtn = find_first_by_aid(uia.ptr, root.ptr, "send_btn");
+                if (sbtn) {
+                    click_element_center(sbtn.ptr);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+            }
             return true;
         };
 

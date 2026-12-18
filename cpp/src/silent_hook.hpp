@@ -133,33 +133,15 @@ struct SilentSession {
             return;
         }
 
-        auto& ctl = CloakController::instance();
-        if (ctl.attach(hwnd, dll_hint)) {
-            if (ctl.send_ctl(hwnd, CMD_CLOAK_DWM_ON)) {
-                used_dwm_cloak = true;
-                ctl.send_ctl(hwnd, CMD_IAT_INSTALL);
-                ctl.send_ctl(hwnd, CMD_FOCUS_SPOOF, 1);
-                wake_normal();
-                tier = "tier1a_dwm_inproc";
-                return;
-            }
-            if (ctl.send_ctl(hwnd, CMD_CLOAK_ON)) {
-                used_dwm_cloak = true;
-                if (was_iconic || !was_visible) {
-                    ShowWindow(hwnd, SW_RESTORE);
-                }
-                tier = "tier1_cloak";
-                return;
-            }
-        }
-
-        // Tier 2: WS_EX_LAYERED alpha=0 + WS_EX_TOOLWINDOW
+        // Note: DWMWA_CLOAK and alpha=0 exclude the window from OS SendInput hit-testing
+        // (mouse clicks pass right through to the window behind).
+        // WS_EX_LAYERED with alpha=1 is 99.6% invisible while preserving 100% OS hit-testing!
         orig_exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_exstyle | WS_EX_LAYERED | WS_EX_TOOLWINDOW);
-        if (SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)) {
+        if (SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA)) {
             used_layered = true;
             wake_normal();
-            tier = "tier2_layered";
+            tier = "tier2_layered_alpha1";
             return;
         } else {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_exstyle);
