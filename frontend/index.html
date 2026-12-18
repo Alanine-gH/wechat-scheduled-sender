@@ -653,7 +653,7 @@
           <div id="updNotes" class="updnotes" hidden></div>
           <div class="row" id="updActions" style="margin-top:10px" hidden>
             <button class="btn primary" id="updDownload" type="button">下载安装包</button>
-            <a class="btn" id="updPage" href="#" target="_blank" rel="noopener">打开发布页</a>
+            <a class="btn" id="updPage" href="https://github.com/Alanine-gH/wechat-scheduled-sender/releases/latest" target="_blank" rel="noopener">打开发布页</a>
             <span class="pill" id="updProg"></span>
           </div>
         </div>
@@ -1438,6 +1438,7 @@ async function checkUpdateNow(manual){
       return;
     }
 
+    if(d.url) $('updPage').href = d.url;
     const cur = d.current ? 'v' + d.current : '当前版本';
     if(d.has_update){
       showUpdBox('new');
