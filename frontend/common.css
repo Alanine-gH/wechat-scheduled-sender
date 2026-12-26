@@ -629,3 +629,51 @@ details.sgroup[open] > summary {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ---- 兼容模式 -----------------------------------------------------------
+ * 部分电脑的旧显卡 / 旧 WebView2 运行时下，毛玻璃（backdrop-filter）与
+ * 渐变动画会让整页渲染成一片空白。开启后界面退化成朴素浅色样式：
+ * 不透明面板、无模糊、无入场动画。原生侧同时改用软件渲染（重启生效）。
+ * ---------------------------------------------------------------------- */
+[data-compat="1"] {
+  --panel: #ffffff;
+  --panel-raised: #ffffff;
+  --panel-solid: #ffffff;
+  --glass-sub: #f1f5f9;
+  --glass-hover: #e6edf6;
+  --input-bg: #ffffff;
+  --bg: #eef2f7;
+  --bg-deep: #e2e8f0;
+  --shadow: 0 1px 2px rgba(15, 23, 42, .14);
+  --shadow-hover: 0 2px 6px rgba(15, 23, 42, .18);
+  --glass-blur: none;
+  --glass-blur-sm: none;
+}
+[data-compat="1"] .card,
+[data-compat="1"] .btn,
+[data-compat="1"] .theme-btn,
+[data-compat="1"] input,
+[data-compat="1"] select,
+[data-compat="1"] textarea,
+[data-compat="1"] .note,
+[data-compat="1"] .warn,
+[data-compat="1"] .preview,
+[data-compat="1"] .msel-panel {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+[data-compat="1"] .rise,
+[data-compat="1"] #myResults.rise {
+  animation: none !important;
+  opacity: 1 !important;
+  transform: none !important;
+}
+[data-compat="1"] body::before,
+[data-compat="1"] body::after {
+  display: none !important;
+}
+[data-compat="1"] .blob,
+[data-compat="1"] .glass {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}

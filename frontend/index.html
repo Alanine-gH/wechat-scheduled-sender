@@ -204,6 +204,7 @@
     </div>
     <div class="row">
       <button class="theme-btn" id="themeToggleBtn" data-theme-toggle type="button">☀ 浅色玻璃</button>
+      <button class="theme-btn" id="compatBtn" data-compat-toggle type="button" title="界面空白 / 显示异常时点这里，改用朴素样式">兼容模式</button>
       <button class="btn" id="openManualBtn" type="button">使用手册</button>
       <label class="dev-switch" id="devSwitchLbl" title="开启后显示脱敏的后端堆栈、接口耗时与报错，不含任何账号/联系人/消息正文">
         <input type="checkbox" id="devModeChk">
@@ -935,6 +936,17 @@ async function loadContacts(account){
     const d = await api('/api/contacts?account='+encodeURIComponent(account||''));
     const curSel = $('accountSel') ? $('accountSel').value : '';
     if(reqGen !== contactsReqGen || curSel !== (account||'')){
+      return;
+    }
+    if(d.ok === false){
+      // 后端已给出可操作原因（数据目录未定位 / 密钥提取失败 / 微信未运行），
+      // 直接显示出来，不要只丢一个空列表让人猜
+      const w = $('accWarn');
+      w.style.display = 'block';
+      w.textContent = '读取群聊/好友失败：' + (d.error || '未知原因')
+        + (d.hint ? ('。' + d.hint) : '');
+      $('mselList').innerHTML = '<div class="msel-empty">读取失败：'
+        + escapeHtml(d.error || '未知原因') + '</div>';
       return;
     }
     state.groups = d.groups || [];
@@ -3174,6 +3186,19 @@ async function checkFirstRunEula(){
 }
 
 /* ---------- 启动 ---------- */
+/* 告诉原生宿主「界面脚本已正常运行」——原生侧据此判断是否白屏 */
+function notifyHostUiReady(){
+  try{
+    if(window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function'){
+      window.chrome.webview.postMessage({id:0, action:'uiReady', args:{
+        cards: document.querySelectorAll('section.card').length,
+        ready: document.readyState,
+        theme: document.documentElement.getAttribute('data-theme') || '',
+        compat: document.documentElement.getAttribute('data-compat') || ''
+      }});
+    }
+  }catch(_){}
+}
 async function loadPaths(){
   try{
     const p = await api('/api/paths');
@@ -3183,6 +3208,8 @@ async function loadPaths(){
   }catch(e){ /* 忽略 */ }
 }
 (async ()=>{
+  // 先报活：原生侧据此判断「脚本已正常运行」，避免把接口慢误判成白屏
+  notifyHostUiReady();
   try{
     await Promise.all([loadMessages(), hydrateScheduleOnStartup()]);
     await loadAccounts();

@@ -23,12 +23,14 @@ struct SemVer {
     int major = 0;
     int minor = 0;
     int patch = 0;
+    int build = 0;  // 第四段构建号：3.0.0.001 → 1（与 3.0.0 区分大小）
     int stable = 0; // 1 = stable, 0 = prerelease
 
     bool operator>(const SemVer& o) const {
         if (major != o.major) return major > o.major;
         if (minor != o.minor) return minor > o.minor;
         if (patch != o.patch) return patch > o.patch;
+        if (build != o.build) return build > o.build;
         return stable > o.stable;
     }
 };
@@ -47,8 +49,14 @@ inline SemVer parse_version(std::string s) {
         return val;
     };
     if (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) v.major = read_num();
-    if (i < s.size() && s[i] == '.') { ++i; v.minor = read_num(); }
-    if (i < s.size() && s[i] == '.') { ++i; v.patch = read_num(); }
+    if (i < s.size() && s[i] == '.') { ++i; if (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) v.minor = read_num(); }
+    if (i < s.size() && s[i] == '.') { ++i; if (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) v.patch = read_num(); }
+    // 第四段（构建号）：3.0.0.001 必须比 3.0.0 新，否则老用户收不到更新提示
+    if (i < s.size() && s[i] == '.' && i + 1 < s.size() &&
+        std::isdigit(static_cast<unsigned char>(s[i + 1]))) {
+        ++i;
+        v.build = read_num();
+    }
     std::string rest = trim(i < s.size() ? s.substr(i) : "");
     v.stable = rest.empty() ? 1 : 0;
     return v;

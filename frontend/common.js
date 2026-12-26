@@ -66,7 +66,7 @@ function getSavedTheme(){
   return 'dark';
 }
 
-function applyTheme(theme){
+function applyTheme(theme, persist){
   const t = theme === 'light' ? 'light' : 'dark';
   try{
     if(typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.setAttribute === 'function'){
@@ -74,7 +74,7 @@ function applyTheme(theme){
     }
   }catch(_){}
   try{
-    if(typeof localStorage !== 'undefined') localStorage.setItem('wcs_theme', t);
+    if(persist !== false && typeof localStorage !== 'undefined') localStorage.setItem('wcs_theme', t);
   }catch(_){}
   try{
     if(typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'){
@@ -116,6 +116,93 @@ function toggleTheme(){
         if(ev && ev.key === 'wcs_theme' && (ev.newValue === 'light' || ev.newValue === 'dark')){
           applyTheme(ev.newValue);
         }
+      });
+    }
+  }catch(_){}
+})();
+
+/* ---------- 兼容模式（界面渲染异常时的自救开关） ----------
+ * 背景：部分电脑的旧显卡 / 旧 WebView2 运行时下，界面会整页空白。
+ * 这里做两层：
+ *   1) 前端立刻切成朴素浅色样式（关毛玻璃、关入场动画）——立即生效；
+ *   2) 同步写入设置 compat_mode，下次启动由原生侧改用软件渲染——需重启。
+ * ------------------------------------------------------------------ */
+function getCompat(){
+  try{
+    if(typeof localStorage !== 'undefined' && localStorage.getItem('wcs_compat') === '1') return true;
+  }catch(_){}
+  try{
+    const w = window.__WCS__;
+    if(w && w.compat) return true;
+  }catch(_){}
+  return false;
+}
+
+async function saveCompatSetting(on){
+  try{
+    await api('/api/settings', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({compat_mode: !!on})});
+    return true;
+  }catch(_){ return false; }
+}
+
+function applyCompat(on, persist){
+  const v = !!on;
+  try{
+    if(typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.setAttribute === 'function'){
+      if(v) document.documentElement.setAttribute('data-compat','1');
+      else document.documentElement.removeAttribute('data-compat');
+    }
+  }catch(_){}
+  try{
+    if(typeof localStorage !== 'undefined'){
+      if(v) localStorage.setItem('wcs_compat','1');
+      else localStorage.removeItem('wcs_compat');
+    }
+  }catch(_){}
+  try{
+    if(typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'){
+      document.querySelectorAll('[data-compat-toggle]').forEach(btn => {
+        btn.textContent = v ? '兼容模式 · 已开' : '兼容模式';
+        btn.setAttribute('aria-pressed', v ? 'true' : 'false');
+        btn.setAttribute('title', v
+          ? '兼容模式已开启（朴素样式）。软件渲染需重启程序生效。'
+          : '界面空白 / 显示异常时点这里，改用朴素样式');
+      });
+    }
+  }catch(_){}
+  if(v) applyTheme('light', false);   // 兼容模式统一浅色，且不覆盖用户的主题偏好
+  if(persist) saveCompatSetting(v);
+  return v;
+}
+
+function toggleCompat(){
+  return applyCompat(!getCompat(), true);
+}
+
+(function initCompat(){
+  // 立即应用，不依赖 DOMContentLoaded：
+  // 该事件在本页的时序下并不总是可靠（曾出现监听注册了却不回调），
+  // 而 __WCS__.compat / localStorage 在脚本执行时就已经确定。
+  applyCompat(getCompat(), false);
+  const bindToggle = () => {
+    try{
+      if(typeof document.querySelectorAll === 'function'){
+        document.querySelectorAll('[data-compat-toggle]').forEach(btn => {
+          if(btn.__wcsCompatBound) return;
+          btn.__wcsCompatBound = true;
+          btn.addEventListener('click', toggleCompat);
+        });
+      }
+    }catch(_){}
+  };
+  bindToggle();
+  try{
+    if(typeof document !== 'undefined' && typeof document.addEventListener === 'function'){
+      document.addEventListener('DOMContentLoaded', () => {
+        applyCompat(getCompat(), false);
+        bindToggle();
       });
     }
   }catch(_){}

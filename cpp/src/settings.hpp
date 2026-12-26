@@ -61,6 +61,7 @@ public:
             {"my_nickname", ""},
             {"myhistory_pages", 3},
             {"myhistory_names_extra", json::array()},
+            {"compat_mode", false},
         };
     }
 
@@ -103,6 +104,7 @@ public:
             {{"key","shot_keep_days"},{"group","清理"},{"label","截图保留天数"},{"type","number"},{"min",1},{"max",3650},{"help","发送截图保留天数"},{"desc","shots/ 保留天数。"}},
             {{"key","pan_url"},{"group","关于"},{"label","百度网盘分享链接"},{"type","text"},{"help","备用网盘下载地址"},{"desc","主界面检查更新展示用。"}},
             {{"key","pan_code"},{"group","关于"},{"label","百度网盘提取码"},{"type","text"},{"help","4 位提取码"},{"desc","备用网盘提取码。"}},
+            {{"key","compat_mode"},{"group","兼容"},{"label","兼容模式（界面渲染异常时启用）"},{"type","bool"},{"help","界面空白时开启"},{"desc","部分电脑的旧显卡或旧 WebView2 运行时会导致界面整页空白。开启后界面改用朴素样式（关闭毛玻璃与动画），并在下次启动时改用软件渲染。若是刚开启，需要重启程序才生效。"}},
         });
     }
 

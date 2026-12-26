@@ -2,6 +2,7 @@
 
 #include "common.hpp"
 #include "crm_campaign.hpp"
+#include "diag.hpp"
 #include "guard_scheduler.hpp"
 #include "planner.hpp"
 #include "settings.hpp"
@@ -29,7 +30,7 @@
 
 namespace wcs {
 
-constexpr const char* APP_VERSION = "3.0.0";
+constexpr const char* APP_VERSION = "3.0.0.001";
 
 struct AccountSlot {
     std::string account;
@@ -326,16 +327,25 @@ public:
             }
         }
         if (target_dir.empty()) {
-            return json{{"ok", false}, {"error", "未找到微信账号数据目录"}, {"groups", json::array()}, {"friends", json::array()}};
+            return json{{"ok", false},
+                        {"error", "未找到微信账号数据目录"},
+                        {"hint", "请确认微信已登录过；仍找不到时，在「高级设置 → 微信文件目录」里手动指定本机微信数据目录（微信 4.x 通常是 xwechat_files）"},
+                        {"groups", json::array()}, {"friends", json::array()}};
         }
         std::string mkey = key_cache_.get_key(target_wxid);
         if (mkey.empty()) {
-            return json{{"ok", false}, {"error", "未获取到该账号的数据库密钥，请先保持微信登录在线"}, {"groups", json::array()}, {"friends", json::array()}};
+            return json{{"ok", false},
+                        {"error", "未获取到该账号的数据库密钥"},
+                        {"hint", "请保持微信客户端登录并运行在桌面；若微信刚自动升级过版本，请退出微信后重新登录一次；仍不行请点「下载排查日志」把日志发回"},
+                        {"groups", json::array()}, {"friends", json::array()}};
         }
         std::vector<wxdb::ContactItem> groups, friends;
         std::string err;
         if (!wxdb::load_contacts_from_db(target_dir, target_wxid, mkey, groups, friends, &err)) {
-            return json{{"ok", false}, {"error", err}, {"groups", json::array()}, {"friends", json::array()}};
+            return json{{"ok", false},
+                        {"error", err},
+                        {"hint", "数据库解密失败：多半是微信刚升级过版本导致密钥与库不匹配。退出微信重新登录一次即可，仍不行请点「下载排查日志」把日志发回"},
+                        {"groups", json::array()}, {"friends", json::array()}};
         }
         json jgroups = json::array();
         for (const auto& g : groups) jgroups.push_back(wxdb::contact_to_json(g));
@@ -610,9 +620,10 @@ public:
                 logs_txt += entry.value("time", "") + " [" + entry.value("account", "") + "] " + entry.value("msg", "") + "\n";
             }
         }
-        std::vector<std::pair<std::string, std::string>> files = {
-            {"runtime_logs.txt", logs_txt},
-            {"settings.json", settings_.load().dump(2)},
+    std::vector<std::pair<std::string, std::string>> files = {
+    {"runtime_logs.txt", logs_txt},
+    {"startup_log.txt", wcs::Diag::collect()},
+    {"settings.json", settings_.load().dump(2)},
             {"doctor.json", run_doctor().dump(2)},
             {"failures.json", failures_.summary("").dump(2)}
         };
