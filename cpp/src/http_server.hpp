@@ -523,7 +523,23 @@ public:
         }
 
         std::thread([this, account, body]() {
-            run_send_worker(account, body);
+            // 顶层兜底：任何异常逃出线程函数都会触发 std::terminate 使整个进程退出（表现为点开始发送后闪退），
+            // 必须在线程入口拦截，只结束当前账号任务并记录错误日志。
+            try {
+                run_send_worker(account, body);
+            } catch (const std::exception& e) {
+                append_log(account, "发送任务异常终止: " + std::string(e.what()));
+                std::lock_guard<std::mutex> lk(rt_mu_);
+                slots_[account].running = false;
+                slots_[account].phase = "idle";
+                slots_[account].current_target.clear();
+            } catch (...) {
+                append_log(account, "发送任务发生未知异常，已终止当前账号任务");
+                std::lock_guard<std::mutex> lk(rt_mu_);
+                slots_[account].running = false;
+                slots_[account].phase = "idle";
+                slots_[account].current_target.clear();
+            }
         }).detach();
 
         return json{{"ok", true}, {"account", account}};
@@ -763,7 +779,18 @@ private:
 
                 uia::SendResult sr;
                 for (int att = 0; att <= retry_times; ++att) {
-                    sr = sender_.send_one(hwnd, pid, tgt, kind, text, mpath, media_first, silent, shot);
+                    // send_one 边界：COM/UIA 调用链可能抛出异常（如 _com_error），转换为失败结果而不是让异常逃出去。
+                    try {
+                        sr = sender_.send_one(hwnd, pid, tgt, kind, text, mpath, media_first, silent, shot);
+                    } catch (const std::exception& e) {
+                        sr = uia::SendResult{};
+                        sr.ok = false;
+                        sr.error = std::string("发送过程异常: ") + e.what();
+                    } catch (...) {
+                        sr = uia::SendResult{};
+                        sr.ok = false;
+                        sr.error = "发送过程发生未知异常";
+                    }
                     if (sr.ok) break;
                     if (att < retry_times) {
                         append_log(account, "发送失败，" + std::to_string(retry_delay) + " 秒后重试 -> " + tgt + ": " + sr.error);
