@@ -1,8 +1,8 @@
 Unicode True
 !include "MUI2.nsh"
 
-Name "微信群发助手 3.0.0.001"
-OutFile "..\dist\WeChatSender-Setup-3.0.0.001-x64.exe"
+Name "微信群发助手 3.0.0.002"
+OutFile "..\dist\WeChatSender-Setup-3.0.0.002-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\WeChatSender"
 InstallDirRegKey HKCU "Software\WeChatSender" "InstallDir"
 RequestExecutionLevel user

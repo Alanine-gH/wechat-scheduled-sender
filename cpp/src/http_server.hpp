@@ -30,7 +30,7 @@
 
 namespace wcs {
 
-constexpr const char* APP_VERSION = "3.0.0.001";
+constexpr const char* APP_VERSION = "3.0.0.002";
 
 struct AccountSlot {
     std::string account;

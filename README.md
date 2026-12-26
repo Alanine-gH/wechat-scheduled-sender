@@ -1,11 +1,12 @@
-# 微信定时群发控制台（C++20 原生引擎 + WebView2 · v3.0.0.001）
+# 微信定时群发控制台（C++20 原生引擎 + WebView2 · v3.0.0.002）
 
 基于 **C++20 原生引擎 + Windows WebView2 + COM UIAutomation** 驱动 **Windows 微信 3.x / 4.x** 桌面客户端的定时群发工具。
 
 - **全新 C++20 + WebView2 架构（v3.0.0+）**：彻底移除 Electron 与 Python 运行时，安装包体积缩减至约 **3.3 MB**，运行时常驻内存低至 **11 ~ 15 MB**，秒级启动、零外部运行环境依赖。
 - **白屏自愈与兼容模式（v3.0.0.001）**：启动时预检 WebView2 运行时；页面加载后 8 秒收不到前端心跳即判定白屏，自动切「兼容模式」（朴素样式 + 软件渲染）并重载；托盘新增「生成排查日志包」「打开日志目录」。
+- **发送闪退修复（v3.0.0.002）**：发送线程入口与 `send_one` 边界增加顶层异常兜底，COM/UIA 链路异常不再导致整个进程退出，按失败重试路径处理。
 - **双分支隔离**：
-  - `main` 分支：C++20 + WebView2 现行维护主线（v3.0.0.001+，详见 [DEVELOPMENT.md](docs/DEVELOPMENT.md)）。
+  - `main` 分支：C++20 + WebView2 现行维护主线（v3.0.0.002+，详见 [DEVELOPMENT.md](docs/DEVELOPMENT.md)）。
   - `python-legacy` 分支：历史 Python + Electron 版本（v2.3.0，已冻结停止维护）。
 - **微信原生搜索与数据库直读**：Windows CNG 硬件加速解密 `contact.db` / `session.db`，支持微信 `4.2.x` `com.Tencent.WCDB.Config.Cipher` 密钥自动提取与 `sqlite3_deserialize` 纯内存只读加载（180+ 群聊与好友百毫秒内读取，零明文临时文件落盘）；支持 `%APPDATA%\Tencent\xwechat\config\*.ini`、注册表及全盘扫描定位微信数据目录。
 - **多级静默发送与风控守卫**：`WS_EX_LAYERED alpha=1` 防穿透隐身发送 + `SetFocus()` + `ValuePattern` 粘贴校验与 `send_btn` 兜底；内置后台定时 `AutoRun` 调度、合规词三级拦截、日/周/单次限额、时段窗口、冷却熔断与失败一键补发。
@@ -21,7 +22,7 @@
 | GitHub Releases（推荐） | https://github.com/Alanine-gH/wechat-scheduled-sender/releases/latest |
 | **百度网盘**（国内备用） | `https://pan.baidu.com/s/1uX-YcOyonI7ALNkEY-WtnQ?pwd=c26c`　提取码 **c26c** |
 
-- 安装包文件名：`WeChatSender-Setup-3.0.0.001-x64.exe`（仅依赖 Windows 10/11 系统自带 Edge WebView2 Runtime）。
+- 安装包文件名：`WeChatSender-Setup-3.0.0.002-x64.exe`（仅依赖 Windows 10/11 系统自带 Edge WebView2 Runtime）。
 - 未做代码签名，双击时 Windows 提示「未知发布者」请选择「仍要运行」。
 - **建议安装到可写目录**（如 `%LOCALAPPDATA%\Programs\WeChatSender` 或 `D:\WeChatSender`），不建议装在 `Program Files` 下（虽已兼容自动回退用户数据至 `%LOCALAPPDATA%\WeChatSender-Data`，但可写目录更便于备份迁移且升级无需提权）。
 - 详细使用教程见 [使用说明-给使用者.md](docs/使用说明-给使用者.md)。
@@ -33,7 +34,7 @@
    ```powershell
    powershell -ExecutionPolicy Bypass -File cpp\build.ps1
    ```
-3. 打包 Windows 安装包：双击 **`打包.bat`**，产物输出至 `dist\WeChatSender-Setup-3.0.0.001-x64.exe`。
+3. 打包 Windows 安装包：双击 **`打包.bat`**，产物输出至 `dist\WeChatSender-Setup-3.0.0.002-x64.exe`。
 
 ---
 
