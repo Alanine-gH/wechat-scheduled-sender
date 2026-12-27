@@ -30,7 +30,33 @@
 
 namespace wcs {
 
-constexpr const char* APP_VERSION = "3.0.0.002";
+constexpr const char* APP_VERSION = "3.0.0.003";
+
+// 读取联系人失败时的可操作提示：按具体错误分类。
+// 之前一律提示「微信刚升级导致密钥与库不匹配」，但 DB 读不到（空文件/路径不对）
+// 与密钥不匹配（HMAC mismatch）是完全不同的两类原因，混在一起会把用户引到错误的方向上。
+inline std::string contacts_error_hint(const std::string& err) {
+    if (err.find("too small") != std::string::npos ||
+        err.find("unreadable") != std::string::npos) {
+        return "数据库文件读不到或是空的（contact.db 为 0 字节）："
+               "多半是选错了账号目录，或该账号还没在这台电脑上真正登录过。"
+               "请先在「高级设置 → 微信文件目录」确认目录，再在微信里登录一次后重试。";
+    }
+    if (err.find("HMAC") != std::string::npos ||
+        err.find("Key verification") != std::string::npos) {
+        return "数据库解密失败：多半是微信刚升级过版本导致密钥与库不匹配。"
+               "退出微信重新登录一次即可，仍不行请点「下载排查日志」把日志发回。";
+    }
+    if (err.find("Missing master key") != std::string::npos) {
+        return "缺少该账号的数据库密钥：请保持微信登录并运行在桌面；"
+               "若微信刚自动升级过版本，退出微信后重新登录一次。";
+    }
+    if (err.find("SQLite") != std::string::npos) {
+        return "数据库已解密但表结构读取失败：多半是微信升级后库结构变了。"
+               "退出微信重新登录一次，仍不行请点「下载排查日志」把日志发回。";
+    }
+    return "读取微信数据库失败。请点「下载排查日志」把日志发回。";
+}
 
 struct AccountSlot {
     std::string account;
@@ -343,8 +369,8 @@ public:
         std::string err;
         if (!wxdb::load_contacts_from_db(target_dir, target_wxid, mkey, groups, friends, &err)) {
             return json{{"ok", false},
-                        {"error", err},
-                        {"hint", "数据库解密失败：多半是微信刚升级过版本导致密钥与库不匹配。退出微信重新登录一次即可，仍不行请点「下载排查日志」把日志发回"},
+                        {"error", "无法读取微信数据库：" + err},
+                        {"hint", contacts_error_hint(err)},
                         {"groups", json::array()}, {"friends", json::array()}};
         }
         json jgroups = json::array();

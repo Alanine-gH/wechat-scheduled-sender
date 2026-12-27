@@ -1241,6 +1241,14 @@ async function saveSchedule(){
 }
 
 /* ---------- 线索与周报 ---------- */
+/* 线索跟进状态字典：与上方筛选下拉保持一致。
+ * 后端 /api/leads 只返回 {leads, counts}，没有 statuses 字典，
+ * 这里用本地字典生成下拉选项，后端认 status 的 key 即可。 */
+const LEAD_STATUSES = [
+  {key:'new', cn:'待筛选'}, {key:'material', cn:'已发资料'}, {key:'escalated', cn:'已转组长'},
+  {key:'won', cn:'已成交'}, {key:'nurture', cn:'长期培育'}, {key:'invalid', cn:'无效'}
+];
+
 async function pollInbox(){
   toast('正在拉取私聊…');
   try{
@@ -1257,7 +1265,9 @@ async function loadLeads(){
     const st = $('leadFilter').value;
     const d = await api('/api/leads' + (st ? '?status='+st : ''));
     const rows = (d.leads||[]);
-    $('leadCount').textContent = `${rows.length} 条 · 共 ${d.stats?.total||0} 条`;
+    // 后端 counts 是「状态 → 条数」的映射，没有 stats.total，总数自己汇总
+    const total = Object.values(d.counts||{}).reduce((a,b)=>a+(Number(b)||0),0);
+    $('leadCount').textContent = `${rows.length} 条 · 共 ${total} 条`;
     const box = $('leadsBox');
     if(!rows.length){
       box.style.display = 'block';
@@ -1267,9 +1277,10 @@ async function loadLeads(){
       return;
     }
     const trs = rows.map(r=>{
-      const t = r.at ? new Date(r.at*1000).toLocaleString('zh-CN',{hour12:false}) : '';
+      const at = r.updated_at || r.at || 0;
+      const t = at ? new Date(at*1000).toLocaleString('zh-CN',{hour12:false}) : '';
       const kw = (r.keywords||[]).map(k=>`<span class="pill">${escapeHtml(k)}</span>`).join(' ');
-      const opts = (d.statuses||[]).map(s=>
+      const opts = LEAD_STATUSES.map(s=>
         `<option value="${s.key}" ${s.key===r.status?'selected':''}>${s.cn}</option>`).join('');
       return `<tr>
         <td style="white-space:nowrap">${t}</td>
@@ -2007,7 +2018,13 @@ async function loadFails(){
   try{
     const d = await api('/api/failures');
     const items = d.items || [];
-    $('failMsg').textContent = `待补发 ${d.stats.pending} 条 · 涉及 ${d.stats.targets} 个目标 · 已解决 ${d.stats.resolved}`;
+    // 后端 /api/failures 返回的是扁平结构：{pending, resolved, target_count, items}
+    // （不是旧 Python 后端那种 stats 嵌套层），这里按实际契约取值并留兜底，
+    // 避免后端结构再变时整个面板抛 TypeError 白屏。
+    const pending = d.pending ?? d.stats?.pending ?? 0;
+    const resolved = d.resolved ?? d.stats?.resolved ?? 0;
+    const targets = d.target_count ?? d.stats?.targets ?? 0;
+    $('failMsg').textContent = `待补发 ${pending} 条 · 涉及 ${targets} 个目标 · 已解决 ${resolved}`;
     const box = $('failBox');
     if(!items.length){
       box.style.display = 'block';
@@ -2016,14 +2033,17 @@ async function loadFails(){
       return;
     }
     const rows = items.map(r=>{
-      const kind = r.kind === 'hook' ? '钩子' : '主文案';
+      // 后端 kind 是目标类型（group/friend），不是旧版后端的「钩子/主文案」
+      const kind = r.kind === 'group' ? '群聊' : (r.kind === 'friend' ? '好友' : (r.kind || ''));
+      const at = r.updated_at || r.created_at || 0;
+      const ts = at ? new Date(at*1000).toLocaleString('zh-CN',{hour12:false}) : '';
       return `<tr>
-        <td style="white-space:nowrap">${escapeHtml(r.at_text||'')}</td>
+        <td style="white-space:nowrap">${escapeHtml(ts)}</td>
         <td>${escapeHtml(r.target||'')}</td>
-        <td>${kind}</td>
+        <td>${escapeHtml(kind)}</td>
         <td class="txt">${escapeHtml((r.text||'').slice(0,30))}</td>
         <td style="white-space:nowrap">失败 ${r.attempts||1} 次</td>
-        <td class="txt" style="color:#b54708">${escapeHtml((r.error||'').slice(0,40))}</td>
+        <td class="txt" style="color:#b54708">${escapeHtml((r.last_error||r.error||'').slice(0,40))}</td>
       </tr>`;
     }).join('');
     box.style.display = 'block';
